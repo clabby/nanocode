@@ -36,6 +36,7 @@ nanocode-durability.workspace = true
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
 nanocode-executor.workspace = true
 graviola.workspace = true
+nanocode-home.workspace = true
 nanocode-http.workspace = true
 nanocode-mpp.workspace = true
 nanocode-platform.workspace = true
