@@ -45,6 +45,24 @@ impl DelegationSender {
             let session = body["labels"]["cascade_id"]
                 .as_str()
                 .ok_or("request lacked a cascade ID")?;
+            let declared = declared(&body);
+            if declared != ["exec", "wait"] {
+                return Err(format!(
+                    "Code Mode antigravity declared top-level tools {declared:?}, expected [\"exec\", \"wait\"]"
+                ));
+            }
+            let exec_description = declarations(&body)
+                .find(|decl| decl["name"].as_str() == Some("exec"))
+                .and_then(|decl| decl["description"].as_str())
+                .unwrap_or_default();
+            if !exec_description.contains("### `search_web`")
+                || !exec_description.contains("### `read_file`")
+                || !exec_description.contains("### `run_command`")
+            {
+                return Err(
+                    "Code Mode antigravity exec description omitted built-in tools".to_owned(),
+                );
+            }
             let contents = body["contents"]
                 .as_array()
                 .ok_or("request lacked contents")?;
@@ -66,15 +84,12 @@ impl DelegationSender {
                 }
                 if contents.len() == 1 {
                     wire.child.set(Some(session.to_owned()));
-                    vec![
-                        call("search_web", json!({"query": "Find a simulated result"})),
-                        call(
-                            "exec",
-                            json!({"code": format!(
-                                "await tools.check_host({{}}); text(JSON.stringify(await tools.submit_result({{output: {OUTPUT:?}}})));"
-                            )}),
-                        ),
-                    ]
+                    vec![call(
+                        "exec",
+                        json!({"code": format!(
+                            "await tools.search_web({{query: 'Find a simulated result'}}); await tools.check_host({{}}); text(JSON.stringify(await tools.submit_result({{output: {OUTPUT:?}}})));"
+                        )}),
+                    )]
                 } else {
                     vec![json!({"text": "Child finished"})]
                 }
@@ -179,8 +194,13 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
         ))
         .build()
         .map_err(|error| error.to_string())?;
-    let runtime = runtime(Arc::new(DelegationSender(Arc::clone(&wire))), store, tools)?;
-    let (parent, _events) = runtime
+    let runtime = runtime(
+        Arc::new(DelegationSender(Arc::clone(&wire))),
+        store,
+        tools,
+        false,
+    )?;
+    let (parent, mut events) = runtime
         .spawn()
         .session_id(SESSION)
         .build()
@@ -212,6 +232,29 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     }
     if result.final_message != OUTPUT {
         return Err(result.final_message);
+    }
+    let mut nested = 0;
+    while let Some(event) = events.try_recv() {
+        if event.kind != nanocode_agent_core::events::AgentEventKind::ToolResult {
+            continue;
+        }
+        let payload: Value = serde_json::from_str(event.payload.get()).unwrap_or(Value::Null);
+        let Some((parent, _)) = payload["call_id"]
+            .as_str()
+            .and_then(|call_id| call_id.rsplit_once("/code-"))
+        else {
+            continue;
+        };
+        nested += 1;
+        if payload["parent_call_id"].as_str() != Some(parent) {
+            return Err(format!(
+                "antigravity_nested_result_unparented: nested result {} named parent {}, not {parent:?}",
+                payload["call_id"], payload["parent_call_id"]
+            ));
+        }
+    }
+    if nested == 0 {
+        return Err("the parent's cells reported no nested tool results".to_owned());
     }
     Ok(())
 }

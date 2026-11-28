@@ -1,5 +1,6 @@
 mod cancel;
 mod delegation;
+mod steps;
 
 use std::{
     collections::VecDeque,
@@ -67,10 +68,14 @@ pub enum AntigravityMutation {
     Gemini4DefaultsHigh,
     SteerJoinsResponses,
     AbandonKeepsFold,
+    DirectToolsIgnored,
+    NestedStepsForgotten,
+    NestedResultUnparented,
+    StepsUnreserved,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -87,6 +92,10 @@ impl AntigravityMutation {
         Self::Gemini4DefaultsHigh,
         Self::SteerJoinsResponses,
         Self::AbandonKeepsFold,
+        Self::DirectToolsIgnored,
+        Self::NestedStepsForgotten,
+        Self::NestedResultUnparented,
+        Self::StepsUnreserved,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -113,6 +122,10 @@ impl AntigravityMutation {
             Self::Gemini4DefaultsHigh => "antigravity_gemini4_defaults_high",
             Self::SteerJoinsResponses => "antigravity_steer_joins_responses",
             Self::AbandonKeepsFold => "antigravity_abandon_keeps_fold",
+            Self::DirectToolsIgnored => "antigravity_direct_tools_ignored",
+            Self::NestedStepsForgotten => "antigravity_nested_steps_forgotten",
+            Self::NestedResultUnparented => "antigravity_nested_result_unparented",
+            Self::StepsUnreserved => "antigravity_steps_unreserved",
         }
     }
 
@@ -132,6 +145,10 @@ impl AntigravityMutation {
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
             Self::AbandonKeepsFold => Production::AbandonKeepsFold,
+            Self::DirectToolsIgnored => Production::DirectToolsIgnored,
+            Self::NestedStepsForgotten => Production::NestedStepsForgotten,
+            Self::NestedResultUnparented => Production::NestedResultUnparented,
+            Self::StepsUnreserved => Production::StepsUnreserved,
             Self::Gemini4OffersNone | Self::Gemini4DefaultsHigh => Production::None,
         }
     }
@@ -153,7 +170,11 @@ impl AntigravityMutation {
             | Self::XhighAsHigh
             | Self::HarnessDefaultsHigh
             | Self::SteerJoinsResponses
-            | Self::AbandonKeepsFold => Types::None,
+            | Self::AbandonKeepsFold
+            | Self::DirectToolsIgnored
+            | Self::NestedStepsForgotten
+            | Self::NestedResultUnparented
+            | Self::StepsUnreserved => Types::None,
         }
     }
 
@@ -256,6 +277,46 @@ impl Wire {
 
 struct Sender(Arc<Wire>);
 
+fn declarations(body: &Value) -> impl Iterator<Item = &Value> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|tool| {
+            tool["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+}
+
+fn declared(body: &Value) -> Vec<&str> {
+    let mut names = declarations(body)
+        .filter_map(|declaration| declaration["name"].as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+}
+
+fn direct_declarations(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let declared = declared(&body);
+    let expected = [
+        "manage_task",
+        "read_file",
+        "run_command",
+        HOLD,
+        QUICK[0],
+        QUICK[1],
+    ];
+    let direct = expected.iter().all(|name| declared.contains(name)) && !declared.contains(&"exec");
+    (!direct).then(|| {
+        format!(
+            "antigravity_direct_tools_ignored: a direct session declared {declared:?}, not its tools and agy's built-ins"
+        )
+    })
+}
+
 fn text_after_response(body: &str) -> Option<String> {
     let body: Value = serde_json::from_str(body).ok()?;
     body["contents"]
@@ -293,7 +354,10 @@ impl nanocode_http::layer::Sender for Sender {
                 wire.wrong.update(|wrong| wrong.push(error.clone()));
             }
             let body = String::from_utf8_lossy(&request.body).into_owned();
-            if let Some(error) = text_after_response(&body) {
+            for error in [text_after_response(&body), direct_declarations(&body)]
+                .into_iter()
+                .flatten()
+            {
                 wire.wrong.update(|wrong| wrong.push(error.clone()));
             }
             wire.bodies.update(|bodies| bodies.push(body.clone()));
@@ -518,9 +582,7 @@ fn tools(wire: &Arc<Wire>, gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>)
             Arc::new(Tool(Arc::clone(wire))),
         ));
     }
-    let builder = builder
-        .exposure(nanocode_tool_provider::ToolExposure::DirectOnly)
-        .tool_recovery(Arc::new(Recovery(Arc::clone(wire))));
+    let builder = builder.tool_recovery(Arc::new(Recovery(Arc::clone(wire))));
     match gate {
         Some(gate) => builder.effect_gate(gate),
         None => builder,
@@ -529,8 +591,9 @@ fn tools(wire: &Arc<Wire>, gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>)
     .expect("the antigravity sim tools build")
 }
 
-fn harness(sender: Arc<dyn nanocode_http::layer::Sender>) -> AntigravityHarness {
+fn harness(sender: Arc<dyn nanocode_http::layer::Sender>, direct: bool) -> AntigravityHarness {
     AntigravityHarness::new()
+        .direct_tools_for(move |_| direct)
         .endpoint(Endpoint {
             base_url: "http://model.sim".to_owned(),
             auth: Auth::ApiKey("sim".to_owned()),
@@ -548,6 +611,7 @@ fn runtime(
     sender: Arc<dyn nanocode_http::layer::Sender>,
     store: SessionStore,
     tools: Tools,
+    direct: bool,
 ) -> Result<Nanocode, String> {
     Nanocode::builder()
         .tools(tools)
@@ -555,7 +619,7 @@ fn runtime(
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
         .durability(store)
-        .google(harness(sender))
+        .google(harness(sender, direct))
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()
@@ -575,7 +639,7 @@ async fn level_sent(
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .durability(store)
-        .google(harness(Arc::new(LevelSender(Arc::clone(&wire)))).model(model))
+        .google(harness(Arc::new(LevelSender(Arc::clone(&wire))), true).model(model))
         .for_backend::<Gemini>()
         .model(model)
         .build()
@@ -704,7 +768,12 @@ async fn epoch_work(
 ) -> Result<(), String> {
     let (store, parts) = media.open(case.store).await?;
     let gate = parts.as_ref().map(|parts| Arc::clone(&parts.gate));
-    let runtime = runtime(Arc::new(Sender(Arc::clone(wire))), store, tools(wire, gate))?;
+    let runtime = runtime(
+        Arc::new(Sender(Arc::clone(wire))),
+        store,
+        tools(wire, gate),
+        true,
+    )?;
     let fresh = *stage.get() == Stage::Fresh;
     let (agent, events) = match fresh {
         true => runtime.spawn().session_id(SESSION).build().await,
@@ -1002,6 +1071,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 2;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = steps::simulate(seed);
+    stats.cases += 1;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
