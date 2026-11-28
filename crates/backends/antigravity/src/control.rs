@@ -344,9 +344,10 @@ impl Inner {
                 return Err(NanocodeError::TurnStopped);
             }
             turn.started.store(true, Ordering::SeqCst);
+            self.config.nano.begin_turn();
             self.emit_started(turn, prompt);
             let ended = self.run(turn, prompt, self.settled_state()).await;
-            return self.settle_local(ended);
+            return self.settle_local(ended).await;
         };
         if turn.cancel.is_fired() {
             self.retire(owner, &turn.id).await;
@@ -382,6 +383,7 @@ impl Inner {
                 return Err(recovery_error(error));
             }
         };
+        self.config.nano.begin_turn();
         self.emit_started(turn, prompt);
         let ended = self.run(turn, prompt, state).await;
         self.settle(owner, turn, ended).await
@@ -415,6 +417,7 @@ impl Inner {
                 .await
                 .map_err(agent_error)?;
                 let state = State::restored(&payload)?;
+                self.config.steps.raise(state.step);
                 self.keep_pages(pages);
                 Ok(state)
             }
@@ -454,10 +457,11 @@ impl Inner {
         }
     }
 
-    fn settle_local(&self, ended: Ended) -> Result<TurnResult> {
+    async fn settle_local(&self, ended: Ended) -> Result<TurnResult> {
         let mut state = self.load();
         match ended {
             Ended::Finished(Ok(done)) => {
+                self.mark_steps(&mut state);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -474,6 +478,10 @@ impl Inner {
                 Err(error)
             }
             Ended::Cancelled | Ended::Stopped => {
+                if matches!(ended, Ended::Cancelled) {
+                    self.config.nano.cancel_turn().await;
+                }
+                self.mark_steps(&mut state);
                 state.close_calls(INTERRUPTED);
                 state.settle();
                 self.save(&state);
@@ -510,6 +518,7 @@ impl Inner {
                 (written.map(|()| Err(NanocodeError::Response(error))), false)
             }
             Ended::Finished(Ok(done)) => {
+                self.mark_steps(&mut state);
                 state.settle();
                 let output = json!({"final_message": done.final_message, "usage": done.usage});
                 let written = self
@@ -520,10 +529,12 @@ impl Inner {
                 (written.map(|()| Ok(done)), true)
             }
             Ended::Cancelled => {
+                self.config.nano.cancel_turn().await;
                 if let Err(error) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await {
                     self.stop();
                     return Err(recovery_error(error));
                 }
+                self.mark_steps(&mut state);
                 state.close_calls(INTERRUPTED);
                 state.settle();
                 let written = self
@@ -815,7 +826,10 @@ impl Inner {
         match state.contents.last_mut() {
             Some(last)
                 if last.role == "user"
-                    && (last.parts.iter().all(|part| part.function_response.is_none())
+                    && (last
+                        .parts
+                        .iter()
+                        .all(|part| part.function_response.is_none())
                         || crate::sim::mutated(crate::sim::Mutation::SteerJoinsResponses)) =>
             {
                 state.transcript.push(Content::user(parts.clone()));
@@ -892,6 +906,7 @@ impl Inner {
         if self.jobs.send(job).is_ok() {
             let _ = receiver.await;
         }
+        self.config.nano.shutdown().await;
         self.config.engine.shutdown().await;
         match &self.config.durable {
             Some(owner) => owner.shutdown().await.map_err(agent_error),

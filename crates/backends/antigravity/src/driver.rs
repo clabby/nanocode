@@ -1,4 +1,4 @@
-use crate::nanotools::NanoTools;
+use crate::nanotools::{NanoTools, Steps};
 use crate::profile::Profile;
 use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
@@ -32,6 +32,7 @@ pub struct Config {
     pub ids: Ids,
     pub engine: Engine,
     pub nano: NanoTools,
+    pub steps: Steps,
     pub model: ModelSelection,
     pub thinking: Thinking,
     pub session: String,
@@ -440,6 +441,7 @@ impl Driver {
         {
             self.inner.set_thinking(thinking);
         }
+        self.inner.config.steps.raise(state.step);
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
         Ok(self)
@@ -451,6 +453,7 @@ impl Driver {
         state.push(Content::user(vec![Part::text(
             nanocode_backend_antigravity_tools::system_message(text),
         )]));
+        self.inner.config.steps.raise(state.step);
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
     }

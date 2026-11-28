@@ -56,15 +56,19 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
             "Run a simulated step",
             json!({"type": "object", "properties": {}}),
             Arc::new(Hang(Arc::clone(&wire))),
-        ))
-        .exposure(nanocode_tool_provider::ToolExposure::DirectOnly);
+        ));
     let tools = match &parts {
         Some(parts) => builder.effect_gate(Arc::clone(&parts.gate)),
         None => builder,
     }
     .build()
     .map_err(|error| error.to_string())?;
-    let runtime = runtime(Arc::new(CancelSender(Arc::clone(&wire))), session, tools)?;
+    let runtime = runtime(
+        Arc::new(CancelSender(Arc::clone(&wire))),
+        session,
+        tools,
+        true,
+    )?;
     let (agent, events) = runtime
         .spawn()
         .session_id(SESSION)

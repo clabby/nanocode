@@ -150,8 +150,10 @@ An unknown built-in name causes session creation to fail.
 - **First user turn.** `<USER_REQUEST>`, `<ADDITIONAL_METADATA>` with the local time, and on the first turn
   `<USER_SETTINGS_CHANGE>` naming the model.
 - **Tools.** `read_file`, `run_command`, `manage_task`, `schedule`, `write_file`, `edit_file`, `search_web`, `ask_question`
-  with agy's declarations byte for byte, then nanocode's tools (`exec`/`wait`, subagent tools, MCP) as Gemini
-  declarations. Results carry `Created At`/`Completed At`; outputs over 10,240 bytes are saved under
+  with agy's behavior, validation and output formats. Like Claude and Codex, sessions call them from Code Mode by
+  default (`exec`/`wait` are the only top-level tools), and every tool call inside a cell counts as a step.
+  `AntigravityHarness::direct_tools_for` (with `direct_subagents`) declares them top-level with agy's byte-exact
+  declarations instead, as tools built with `ToolExposure::DirectOnly` do. Results carry `Created At`/`Completed At`; outputs over 10,240 bytes are saved under
   `brain/<conversation>/.system_generated/steps/<step>/output.txt` and shown head and tail.
   `run_command` backgrounds itself after `WaitMsBeforeAsync`; background results, cancellations and timers come
   back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle.

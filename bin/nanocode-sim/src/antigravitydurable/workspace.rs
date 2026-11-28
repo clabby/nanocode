@@ -126,7 +126,7 @@ fn runtime_for(
         .http_layer(NoCodexInference)
         .build()
         .map_err(|error| error.to_string())?;
-    let antigravity = harness(model).shell(Arc::new(ProbeShell));
+    let antigravity = harness(model, true).shell(Arc::new(ProbeShell));
     let antigravity = if override_path {
         antigravity.workspace(OVERRIDE)
     } else {
