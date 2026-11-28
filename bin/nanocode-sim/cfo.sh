@@ -144,6 +144,8 @@ default_table='
 2 executor_twice pass --scenario executor --twice
 8 capture pass --scenario capture
 2 capture_twice pass --scenario capture --twice
+1 shell_stop pass --scenario shell_stop
+1 canary_shell_stop_credits_attempt canary --scenario shell_stop --mutation credit_attempt
 1 canary_ack_buffered_admission canary --scenario turns --policy turnlog --mutation ack_buffered_admission
 1 canary_ack_buffered_result canary --scenario turns --policy turnlog --mutation ack_buffered_result
 1 canary_archive_drops_events canary --scenario turns --policy turnlog --event-bytes 32768 --mutation archive_drops_events
