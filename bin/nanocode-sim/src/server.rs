@@ -263,10 +263,20 @@ pub(crate) fn events(
     delta: Option<Value>,
     stop: &str,
 ) -> String {
+    events_after(model, id, (block, delta), stop, 1)
+}
+
+pub(crate) fn events_after(
+    model: &str,
+    id: &str,
+    (block, delta): (&Value, Option<Value>),
+    stop: &str,
+    input_tokens: u64,
+) -> String {
     let mut list = vec![
         (
             "message_start",
-            json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+            json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":0}}}),
         ),
         (
             "content_block_start",

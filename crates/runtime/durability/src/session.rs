@@ -14,9 +14,9 @@ use nanocode_trace::Instrument;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    Committed, DurableState, EncodedPayload, Error, OperationStatus, OwnerId, OwnerToken, Result,
-    SessionRecord, Settle, StateCommit, StateStore, SteerState, StepStatus, StoreError, StoreEvent,
-    StoreReplacement, StoredState, SummaryUpdate, Transition,
+    Committed, DurableState, EncodedPayload, Error, OperationState, OperationStatus, OwnerId,
+    OwnerToken, Result, SessionRecord, Settle, StateCommit, StateStore, SteerState, StepStatus,
+    StoreError, StoreEvent, StoreReplacement, StoredState, SummaryUpdate, Transition,
     catalog::{is_listed, prompt_text, summarize},
     shared_store::SharedStore,
     state::RetainedCheckpoint,
@@ -329,6 +329,13 @@ enum Command {
     State {
         result: oneshot::Sender<Result<DurableState>>,
     },
+    Operation {
+        operation_id: String,
+        result: oneshot::Sender<Result<Option<OperationState>>>,
+    },
+    Record {
+        result: oneshot::Sender<Result<Option<crate::catalog::SessionRecord>>>,
+    },
     LatestCheckpoint {
         result: oneshot::Sender<Result<Option<EncodedPayload>>>,
     },
@@ -523,6 +530,8 @@ impl Command {
             }
             Self::RecoverFailure { result, .. } => drop(result.send(Err(error))),
             Self::State { result } => drop(result.send(Err(error))),
+            Self::Operation { result, .. } => drop(result.send(Err(error))),
+            Self::Record { result } => drop(result.send(Err(error))),
             Self::CurrentOwner { result } => drop(result.send(Err(error))),
             Self::PendingTurn { result } => drop(result.send(Err(error))),
             Self::LatestCheckpoint { result } => drop(result.send(Err(error))),
@@ -994,6 +1003,11 @@ impl Driver {
                 drop(result.send(outcome));
             }
             Command::State { result } => drop(result.send(Ok(self.state.clone()))),
+            Command::Operation {
+                operation_id,
+                result,
+            } => drop(result.send(Ok(self.state.operation(&operation_id).cloned()))),
+            Command::Record { result } => drop(result.send(Ok(self.state.session().cloned()))),
             Command::LatestCheckpoint { result } => {
                 let outcome = match self.state.latest_checkpoint() {
                     Some(value) => value.load(&mut *self.store, &self.state_id).await.map(Some),
@@ -1192,7 +1206,7 @@ impl Driver {
                     } else if !receipts.is_empty() {
                         SteerReceiptStatus::Withdrawn
                     } else if self.terminal_receipt_limit.is_none()
-                        && self.state.receipts_complete()
+                        && self.state.steer_receipts_complete(&message_id)
                     {
                         SteerReceiptStatus::Absent
                     } else {
@@ -1481,7 +1495,12 @@ impl Driver {
             return false;
         }
         let operation_id = match command {
-            Command::Acquire { .. }
+            Command::IdentifiedSteerAccepted { message_id, .. }
+            | Command::SteerReceipt { message_id, .. } => {
+                return !self.state.receipts_exclude_steer(message_id);
+            }
+            Command::Abandonable { .. }
+            | Command::Acquire { .. }
             | Command::AcquireAgent { .. }
             | Command::Append { .. }
             | Command::CommitCheckpoint { .. }
@@ -1491,6 +1510,7 @@ impl Driver {
             | Command::LoadPayload { .. }
             | Command::LoadPayloads { .. }
             | Command::PendingTurn { .. }
+            | Command::Record { .. }
             | Command::Stage { .. } => return false,
             Command::Admit { operation_id, .. }
             | Command::AdmitAutomatic {
@@ -1509,18 +1529,16 @@ impl Driver {
             | Command::Continuation { operation_id, .. }
             | Command::Fail { operation_id, .. }
             | Command::FailAttempt { operation_id, .. }
+            | Command::Operation { operation_id, .. }
             | Command::RecoverFailure { operation_id, .. }
             | Command::Release { operation_id, .. }
             | Command::RetainedSteers { operation_id, .. }
             | Command::UnfinishedOperation { operation_id, .. }
             | Command::WithdrawSteer { operation_id, .. } => operation_id,
-            Command::Abandonable { .. }
-            | Command::DiscardUnused { .. }
+            Command::DiscardUnused { .. }
             | Command::CarrySteers { .. }
-            | Command::IdentifiedSteerAccepted { .. }
             | Command::PruneReceipts { .. }
-            | Command::State { .. }
-            | Command::SteerReceipt { .. } => return true,
+            | Command::State { .. } => return true,
         };
         self.state.operation(operation_id).is_none() && !self.state.receipts_exclude(operation_id)
     }
@@ -3050,10 +3068,10 @@ impl WeakDurableSession {
         let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
         let (result, receiver) = oneshot::channel();
         commands
-            .send(Command::State { result }.into())
+            .send(Command::Record { result }.into())
             .await
             .map_err(|_| Error::DriverStopped)?;
-        Ok(receive(receiver).await?.session().cloned())
+        receive(receiver).await
     }
 
     pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
@@ -3391,7 +3409,9 @@ impl DurableSession {
     }
 
     pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        Ok(self.state().await?.session().cloned())
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::Record { result }).await?;
+        receive(receiver).await
     }
 
     pub async fn open_sibling(&self, state_id: impl Into<String>) -> Result<Self> {
@@ -3484,6 +3504,16 @@ impl DurableSession {
     pub async fn state(&self) -> Result<DurableState> {
         let (result, receiver) = oneshot::channel();
         self.send(Command::State { result }).await?;
+        receive(receiver).await
+    }
+
+    pub async fn operation(&self, operation_id: String) -> Result<Option<OperationState>> {
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::Operation {
+            operation_id,
+            result,
+        })
+        .await?;
         receive(receiver).await
     }
 

@@ -26,6 +26,9 @@ impl App {
             "tempo" => {
                 nanocode_platform::spawn_task(tempo(tx));
             }
+            "opencode" | "opencode-go" => {
+                nanocode_platform::spawn_task(opencode(tx));
+            }
             "antigravity" => self.login_google(
                 rest.trim(),
                 Some(nanocode::antigravity::AuthMethod::Antigravity),
@@ -60,7 +63,7 @@ impl App {
             }
             _ => self.notice(
                 NoticeLevel::Info,
-                "usage: /login codex|claude|google|antigravity|google-ai-plan|vertex|tempo",
+                "usage: /login codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode",
             ),
         }
     }
@@ -270,6 +273,29 @@ async fn tempo(tx: UnboundedSender<AppEvent>) {
             format!("signed in with Tempo ID as {account}; {TEMPO_PAYS}"),
         ),
         Err(error) => notice(NoticeLevel::Error, format!("login tempo: {error}")),
+    }
+}
+
+async fn opencode(tx: UnboundedSender<AppEvent>) {
+    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
+    let login = match crate::opencode_console::DeviceLogin::start().await {
+        Ok(login) => login,
+        Err(error) => return notice(NoticeLevel::Error, format!("login opencode: {error}")),
+    };
+    notice(
+        NoticeLevel::Info,
+        format!(
+            "{}; check that it shows {}",
+            browse("OpenCode sign-in", login.url()),
+            login.user_code()
+        ),
+    );
+    match login.complete().await {
+        Ok(_) => notice(
+            NoticeLevel::Info,
+            "signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned(),
+        ),
+        Err(error) => notice(NoticeLevel::Error, format!("login opencode: {error}")),
     }
 }
 

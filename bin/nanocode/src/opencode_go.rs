@@ -37,8 +37,14 @@ pub(crate) struct Offer {
 type Listing = Arc<nanocode_sync::SetOnce<Result<Vec<Offer>, String>>>;
 
 #[derive(Clone)]
+enum Credential {
+    Key(Arc<str>),
+    Login(Arc<crate::opencode_console::Console>),
+}
+
+#[derive(Clone)]
 pub(crate) struct OpenCodeGo {
-    key: Arc<str>,
+    credential: Credential,
     listing: Listing,
 }
 
@@ -47,28 +53,47 @@ impl OpenCodeGo {
     pub(crate) const PREFIX: &str = "opencode-go/";
     pub(crate) const ABOUT: &str = "models your OpenCode Go subscription serves";
 
+    fn auth(&self) -> nanocode::codex::OpenAiAuth {
+        match &self.credential {
+            Credential::Key(key) => nanocode::codex::OpenAiAuth::api_key(Arc::clone(key)),
+            Credential::Login(console) => console.openai_auth(),
+        }
+    }
+
     pub(crate) fn chat(&self) -> nanocode::codex::OpenAiBuilder {
-        nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key(Arc::clone(&self.key)))
+        nanocode::OpenAi::builder(self.auth())
             .chat_gateway(nanocode::codex::transport::ChatGateway::opencode_go())
     }
 
     pub(crate) fn responses(&self) -> nanocode::codex::OpenAiBuilder {
-        nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key(Arc::clone(&self.key)))
+        nanocode::OpenAi::builder(self.auth())
             .responses_gateway(nanocode::codex::transport::ResponsesGateway::opencode_go())
     }
 
     pub(crate) fn claude(&self) -> Result<nanocode::claude::ClaudeClient, String> {
-        let mut headers = nanocode_http::types::header::HeaderMap::new();
-        let mut value =
-            nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {}", self.key))
+        let http = nanocode::claude::ClaudeClient::http_client();
+        match &self.credential {
+            Credential::Key(key) => {
+                let mut headers = nanocode_http::types::header::HeaderMap::new();
+                let mut value = nanocode_http::types::header::HeaderValue::from_str(&format!(
+                    "Bearer {key}"
+                ))
                 .map_err(|error| format!("{KEY}: {error}"))?;
-        value.set_sensitive(true);
-        headers.insert(nanocode_http::types::header::AUTHORIZATION, value);
-        Ok(nanocode::claude::ClaudeClient::with_auth_headers(
-            nanocode::claude::ClaudeClient::http_client(),
-            MESSAGES_URL.to_owned(),
-            headers,
-        ))
+                value.set_sensitive(true);
+                headers.insert(nanocode_http::types::header::AUTHORIZATION, value);
+                Ok(nanocode::claude::ClaudeClient::with_auth_headers(
+                    http,
+                    MESSAGES_URL.to_owned(),
+                    headers,
+                ))
+            }
+            Credential::Login(console) => Ok(nanocode::claude::ClaudeClient::with_auth_headers(
+                http,
+                MESSAGES_URL.to_owned(),
+                nanocode_http::types::header::HeaderMap::new(),
+            )
+            .with_http_layer(console.bearer_layer())),
+        }
     }
 
     pub(crate) async fn load(&self) -> Result<(), String> {
@@ -165,7 +190,7 @@ fn env(name: &str) -> Option<String> {
 pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelClients, String> {
     let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
     let path = home.nanocode_home().join(SAVED_KEY);
-    let key = match env(KEY) {
+    let credential = match env(KEY) {
         Some(key) => {
             if let Err(error) = crate::custom_endpoint::remember(&path, &key) {
                 eprintln!(
@@ -173,15 +198,20 @@ pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelCli
                     path.display()
                 );
             }
-            key
+            Credential::Key(Arc::from(key))
         }
-        None => match crate::custom_endpoint::saved(&path)? {
-            Some(key) => key,
-            None => return Ok(clients),
+        None => match crate::opencode_console::Console::saved()? {
+            Some(console) => Credential::Login(console),
+            None => match crate::custom_endpoint::saved(&path)? {
+                Some(key) => Credential::Key(Arc::from(key)),
+                None => return Ok(clients),
+            },
         },
     };
-    nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|error| format!("{KEY}: {error}"))?;
+    if let Credential::Key(key) = &credential {
+        nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|error| format!("{KEY}: {error}"))?;
+    }
     nanocode::codex::transport::install_default_rustls_crypto_provider();
     let listing = Listing::default();
     let filled = Arc::clone(&listing);
@@ -190,7 +220,7 @@ pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelCli
         .spawn(move || drop(filled.set(list())))
         .map_err(|error| format!("failed to start listing OpenCode Go models: {error}"))?;
     Ok(clients.opencode_go(OpenCodeGo {
-        key: Arc::from(key),
+        credential,
         listing,
     }))
 }

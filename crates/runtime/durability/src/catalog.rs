@@ -1126,7 +1126,11 @@ mod store {
         }
 
         pub async fn load_resumable(&self, id: &str) -> Result<ResumableSession> {
-            loading::load_resumable(self, id).await
+            loading::load_resumable(self, id, false).await
+        }
+
+        pub async fn load_resumable_deferred(&self, id: &str) -> Result<ResumableSession> {
+            loading::load_resumable(self, id, true).await
         }
 
         pub async fn turns(&self, id: &str) -> Result<Vec<StoredTurn>> {
@@ -1146,20 +1150,20 @@ mod store {
         }
 
         pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
-            let Some(state) = self.peek(id).await? else {
+            let Some(state) = self.peek_head(id).await? else {
                 return Ok(Vec::new());
             };
-            let Some(since) = state
-                .operations()
-                .iter()
+            let sealed = state
+                .sealed_since(&mut self.store.clone(), id, request_id)
+                .await?;
+            let every = || state.operations().iter().chain(sealed.iter());
+            let Some(since) = every()
                 .find(|(operation_id, _)| operation_id.as_str() == request_id)
                 .map(|(_, operation)| operation.accepted_order())
             else {
                 return Ok(Vec::new());
             };
-            let mut completed: Vec<(u64, String)> = state
-                .operations()
-                .iter()
+            let mut completed: Vec<(u64, String)> = every()
                 .filter(|(_, operation)| {
                     operation.accepted_order() > since
                         && matches!(operation.status, OperationStatus::Completed { .. })
@@ -1212,7 +1216,8 @@ mod store {
                 Some(request_id) => state.operation(request_id).is_some(),
                 None => state.first_pending_operation().is_some(),
             };
-            if !found(&state) {
+            let excluded = request_id.is_some_and(|request_id| state.receipts_exclude(request_id));
+            if !found(&state) && !excluded {
                 state
                     .hydrate(&mut self.store.clone(), id, &mut HashSet::new(), true)
                     .await?;
@@ -1771,6 +1776,7 @@ mod store {
             &self,
             id: &str,
             state: &DurableState,
+            defers: bool,
         ) -> Result<Option<HydratedCheckpoint>> {
             let Some(payload) = state.latest_checkpoint() else {
                 return Ok(None);
@@ -1781,7 +1787,7 @@ mod store {
                 .as_deref()
                 .and_then(|kept| kept.take(id).map(|checkpoint| (kept, checkpoint)))
             else {
-                return self.whole_checkpoint(id, state).await;
+                return self.whole_checkpoint(id, state, defers).await;
             };
             if checkpoint.key == payload.key() {
                 kept.note_exact();
@@ -1805,6 +1811,7 @@ mod store {
             &self,
             id: &str,
             state: &DurableState,
+            defers: bool,
         ) -> Result<Option<HydratedCheckpoint>> {
             let Some(payload) = state.latest_checkpoint() else {
                 return Ok(None);
@@ -1821,9 +1828,15 @@ mod store {
                 Some(family) => self.formats.family(family)?,
                 None => self.formats.owner(&value)?,
             };
-            let (value, hydrated) = format
-                .hydrate_typed(PayloadReader::store(&self.store, id), value, &mut records)
-                .await?;
+            let reader = PayloadReader::store(&self.store, id);
+            if defers
+                && let Some(head) = format
+                    .hydrate_deferred(reader, &value, &mut records)
+                    .await?
+            {
+                return Ok(Some((head, loaded, records, None)));
+            }
+            let (value, hydrated) = format.hydrate_typed(reader, value, &mut records).await?;
             Ok(Some((value, loaded, records, hydrated)))
         }
 
@@ -1837,15 +1850,18 @@ mod store {
                 return Ok(None);
             };
             let Some(previous) = previous else {
-                return Ok(self.whole_checkpoint(id, state).await?.map(|loaded| {
-                    (
-                        loaded,
-                        Advance {
-                            whole: true,
-                            ..Advance::default()
-                        },
-                    )
-                }));
+                return Ok(self
+                    .whole_checkpoint(id, state, false)
+                    .await?
+                    .map(|loaded| {
+                        (
+                            loaded,
+                            Advance {
+                                whole: true,
+                                ..Advance::default()
+                            },
+                        )
+                    }));
             };
             let mut records = HashSet::new();
             let loaded = payload

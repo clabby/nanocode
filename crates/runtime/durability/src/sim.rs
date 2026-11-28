@@ -27,3 +27,16 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+std::thread_local! {
+    static HYDRATED_RECEIPT_PAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn hydrated_receipt_pages() -> u64 {
+    HYDRATED_RECEIPT_PAGES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn hydrated(pages: usize) {
+    HYDRATED_RECEIPT_PAGES.with(|hydrated| hydrated.set(hydrated.get() + pages as u64));
+}
