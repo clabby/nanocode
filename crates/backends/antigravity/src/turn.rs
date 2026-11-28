@@ -249,7 +249,11 @@ impl Inner {
         let mut first_output = None;
         let mut on_part = |part: &Part| {
             first_event.get_or_insert_with(|| nanos(started));
-            if let Some(text) = part.text.as_deref().filter(|_| !part.is_thought()) {
+            if let Some(text) = part
+                .text
+                .as_deref()
+                .filter(|text| !text.is_empty() && !part.is_thought())
+            {
                 first_output.get_or_insert_with(|| nanos(started));
                 emit(
                     events,
