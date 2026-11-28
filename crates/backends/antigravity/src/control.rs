@@ -417,7 +417,6 @@ impl Inner {
                 .await
                 .map_err(agent_error)?;
                 let state = State::restored(&payload)?;
-                self.config.steps.raise(state.step);
                 self.keep_pages(pages);
                 Ok(state)
             }
@@ -461,7 +460,6 @@ impl Inner {
         let mut state = self.load();
         match ended {
             Ended::Finished(Ok(done)) => {
-                self.mark_steps(&mut state);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -481,7 +479,6 @@ impl Inner {
                 if matches!(ended, Ended::Cancelled) {
                     self.config.nano.cancel_turn().await;
                 }
-                self.mark_steps(&mut state);
                 state.close_calls(INTERRUPTED);
                 state.settle();
                 self.save(&state);
@@ -518,7 +515,6 @@ impl Inner {
                 (written.map(|()| Err(NanocodeError::Response(error))), false)
             }
             Ended::Finished(Ok(done)) => {
-                self.mark_steps(&mut state);
                 state.settle();
                 let output = json!({"final_message": done.final_message, "usage": done.usage});
                 let written = self
@@ -534,7 +530,6 @@ impl Inner {
                     self.stop();
                     return Err(recovery_error(error));
                 }
-                self.mark_steps(&mut state);
                 state.close_calls(INTERRUPTED);
                 state.settle();
                 let written = self
@@ -907,7 +902,6 @@ impl Inner {
             let _ = receiver.await;
         }
         self.config.nano.shutdown().await;
-        self.config.engine.shutdown().await;
         match &self.config.durable {
             Some(owner) => owner.shutdown().await.map_err(agent_error),
             None => Ok(()),

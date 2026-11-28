@@ -19,9 +19,11 @@ pub enum Mutation {
     AbandonKeepsFold,
     IgnoreWorkspaceOverride,
     DirectToolsIgnored,
-    NestedStepsForgotten,
     NestedResultUnparented,
-    StepsUnreserved,
+    NoticesDropped,
+    BusyIgnored,
+    DefaultToolsMissing,
+    CloseSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

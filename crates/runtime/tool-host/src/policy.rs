@@ -81,6 +81,10 @@ pub trait CodeModeToolPolicy: Send + Sync {
         false
     }
 
+    fn close_session<'a>(&'a self, _session_id: &'a str) -> crate::embedded::HostFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     fn running_output<'a>(
         &'a self,
         _call_id: &'a str,

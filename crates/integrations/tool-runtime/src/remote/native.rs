@@ -996,7 +996,7 @@ impl HandHost for NativeHost {
 
     fn open(
         &self,
-        _session_id: &str,
+        session_id: &str,
         excluded: Vec<String>,
         brain: HandBrain,
     ) -> Result<Arc<dyn HandSession>, CodeModeHostError> {
@@ -1010,9 +1010,14 @@ impl HandHost for NativeHost {
             .hand_calls(hands)
             .build()
             .map_err(error)?;
-        Ok(Arc::new(NativeSession(Arc::new(
-            ToolRuntime::new_with_tools(self.workspace.clone(), Vec::new(), &tools),
-        ))))
+        Ok(Arc::new(NativeSession {
+            runtime: Arc::new(ToolRuntime::new_with_tools(
+                self.workspace.clone(),
+                Vec::new(),
+                &tools,
+            )),
+            session_id: Arc::from(session_id),
+        }))
     }
 
     fn end_turn<'a>(
@@ -1058,7 +1063,10 @@ fn with_notices(mut output: ToolOutput, notices: Vec<String>) -> ToolOutput {
     output
 }
 
-struct NativeSession(Arc<ToolRuntime>);
+struct NativeSession {
+    runtime: Arc<ToolRuntime>,
+    session_id: Arc<str>,
+}
 
 impl HandSession for NativeSession {
     fn execute<'a>(
@@ -1068,7 +1076,7 @@ impl HandSession for NativeSession {
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(
-            self.0
+            self.runtime
                 .execute_code_owned_with_updates(source, context, observer),
         )
     }
@@ -1080,7 +1088,7 @@ impl HandSession for NativeSession {
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            self.0
+            self.runtime
                 .wait_for_code_with_updates(input, context.as_context(), observer)
                 .await
         })
@@ -1094,40 +1102,50 @@ impl HandSession for NativeSession {
     ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
             let context = context.as_context();
-            let output = self.0.execute_nested_tool(name, input, context).await;
+            let output = self.runtime.execute_nested_tool(name, input, context).await;
             if context.call_id().contains("/code-") {
                 return output;
             }
-            with_notices(output, self.0.session_notices(context.session_id()))
+            with_notices(output, self.runtime.session_notices(context.session_id()))
         })
     }
 
     fn cancel<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async move { self.0.control().cancel_with_updates(observer).await })
+        Box::pin(async move { self.runtime.control().cancel_with_updates(observer).await })
     }
 
     fn cancel_turn<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async move { self.0.control().cancel_turn_with_updates(observer).await })
+        Box::pin(async move {
+            self.runtime
+                .control()
+                .cancel_turn_with_updates(observer)
+                .await
+        })
     }
 
     fn detach_turn<'a>(&'a self, observers: DetachedObservers<'a>) -> HostFuture<'a, ()> {
-        Box::pin(async move { self.0.control().detach_turn_with_updates(observers).await })
+        Box::pin(async move {
+            self.runtime
+                .control()
+                .detach_turn_with_updates(observers)
+                .await
+        })
     }
 
     fn begin_turn(&self) {
-        self.0.control().begin_turn();
+        self.runtime.control().begin_turn();
     }
 
     fn preempt(&self) -> HostFuture<'_, ()> {
-        Box::pin(async move { self.0.control().preempt_turn().await })
+        Box::pin(async move { self.runtime.control().preempt_turn().await })
     }
 
     fn settle_preempt(&self) {
-        self.0.control().settle_preempt();
+        self.runtime.control().settle_preempt();
     }
 
     fn running_tasks(&self) -> Vec<RunningTask> {
-        self.0.running_tasks()
+        self.runtime.running_tasks()
     }
 
     fn notices<'a>(
@@ -1136,26 +1154,29 @@ impl HandSession for NativeSession {
         wait: Duration,
     ) -> HostFuture<'a, crate::embedded::JobNotices> {
         Box::pin(async move {
-            let notices = self.0.session_notices(session_id);
-            if notices.is_empty() && self.0.session_busy(session_id) {
+            let notices = self.runtime.session_notices(session_id);
+            if notices.is_empty() && self.runtime.session_busy(session_id) {
                 nanocode_sync::select! {
-                    () = self.0.session_notice(session_id) => {}
+                    () = self.runtime.session_notice(session_id) => {}
                     () = nanocode_platform::sleep(wait) => {}
                 }
                 return crate::embedded::JobNotices {
-                    notices: self.0.session_notices(session_id),
-                    busy: self.0.session_busy(session_id),
+                    notices: self.runtime.session_notices(session_id),
+                    busy: self.runtime.session_busy(session_id),
                 };
             }
             crate::embedded::JobNotices {
-                busy: self.0.session_busy(session_id),
+                busy: self.runtime.session_busy(session_id),
                 notices,
             }
         })
     }
 
     fn close(&self) -> HostFuture<'_, ()> {
-        Box::pin(async move { self.0.control().cancel().await })
+        Box::pin(async move {
+            self.runtime.control().cancel().await;
+            self.runtime.close_session(&self.session_id).await;
+        })
     }
 }
 

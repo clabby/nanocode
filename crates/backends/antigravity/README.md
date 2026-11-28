@@ -127,11 +127,11 @@ Google's subscription eligibility check can return a managed project identifier.
 Embedders configure the same with `AntigravityHarness::new().google(GoogleConfig { .. }).endpoint(..).retry(..).explicit_cache(..)` and
 `RuntimeBuilder::harness`.
 
-SDK hosts can call `AntigravityHarness::without_builtin_tools(["search_web", "schedule"])` to omit those
-declarations and reject calls to those names. Sessions use all built-ins by default.
-
-Built-in names stay reserved even when the harness withholds them. Host tools with other names remain available.
-An unknown built-in name causes session creation to fail.
+Like the Claude and Codex harnesses, a session runs the tools its host gives it. A host that gives none gets all of
+agy's built-ins over the local machine. A host that gives its own includes the agy tools it wants:
+`antigravity::host_tools(workspace, app_data, files, shell)` returns `read_file`, `write_file`, `edit_file`,
+`run_command` and `manage_task` over the host's file host and shell, for example on a remote hand. Their background
+tasks report through the tools' Code Mode notices, so the harness hears of them wherever the tools run.
 
 ## Crates
 
@@ -139,7 +139,7 @@ An unknown built-in name causes session creation to fail.
 | --- | --- |
 | `nanocode-backend-antigravity-client` | The Gemini wire format and its byte-exact encoder, SSE streaming, retries, explicit context caching, the Gemini API, Vertex AI, gateway and subscription routes |
 | `nanocode-google-auth` | Google Cloud access tokens from Application Default Credentials (in `crates/core`, shared with the Claude on Vertex route) |
-| `nanocode-backend-antigravity-tools` | The engine tools with agy's declarations, validation errors and output formats, background tasks and timers |
+| `nanocode-backend-antigravity-tools` | agy's tool logic: declarations, validation errors and output formats, and each session's background tasks, timers and messages |
 | `nanocode-backend-antigravity` | The driver: pinned prompts, request assembly, reminders, messages, compaction, model profiles |
 
 ## What it reproduces
@@ -151,19 +151,20 @@ An unknown built-in name causes session creation to fail.
   `<USER_SETTINGS_CHANGE>` naming the model.
 - **Tools.** `read_file`, `run_command`, `manage_task`, `schedule`, `write_file`, `edit_file`, `search_web`, `ask_question`
   with agy's behavior, validation and output formats. Like Claude and Codex, sessions call them from Code Mode by
-  default (`exec`/`wait` are the only top-level tools), and every tool call inside a cell counts as a step.
-  `AntigravityHarness::direct_tools_for` (with `direct_subagents`) declares them top-level with agy's byte-exact
-  declarations instead, as tools built with `ToolExposure::DirectOnly` do. Results carry `Created At`/`Completed At`; outputs over 10,240 bytes are saved under
+  default (`exec`/`wait` are the only top-level tools). `AntigravityHarness::direct_tools_for` (with
+  `direct_subagents`) declares them top-level with agy's byte-exact declarations instead. Results carry
+  `Created At`/`Completed At`; outputs over 10,240 bytes are saved under
   `brain/<conversation>/.system_generated/steps/<step>/output.txt` and shown head and tail.
   `run_command` backgrounds itself after `WaitMsBeforeAsync`; background results, cancellations and timers come
-  back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle.
+  back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle,
+  and a turn stays open while a non-daemon task runs. Closing an agent ends the commands it started.
 - **Reminders.** The efficiency reminder after two rounds in a row of at most one effective call, as agy counts them.
 - **Requests.** `streamGenerateContent?alt=sse`, agy's labels, headers and generation config per model, its JSON
   spacing, sorted argument keys, echoed thought signatures and its placeholder signature on unsigned calls. The
   system instruction and tools never change during a session, so Gemini's implicit cache keeps the prefix.
 - **Compaction.** At a reported prompt size of 512,000 tokens (256,000 for gemini-3 and claude), the same prefix plus
-  agy's summary prompt with 32,768 output tokens, then a `<CONTEXT_SUMMARY>` turn with the last ten requests and the
-  running tasks. The full transcript stays in `.system_generated/logs/transcript*.jsonl`. `/compact` runs it on demand.
+  agy's summary prompt with 32,768 output tokens, then a `<CONTEXT_SUMMARY>` turn with the last ten requests (the
+  model lists running tasks with `manage_task`). The full transcript stays in `.system_generated/logs/transcript*.jsonl`. `/compact` runs it on demand.
 
 `scripts/antigravity-request-parity.py` replays one model script against `agy` and nanocode through a mock gateway
 and diffs their requests.

@@ -441,13 +441,30 @@ impl ToolRuntime {
         }
     }
 
+    pub async fn close_session(&self, session_id: &str) {
+        match &self.inner {
+            Runtime::Native(runtime) => {
+                for policy in &runtime.registry.policies {
+                    policy.close_session(session_id).await;
+                }
+            }
+            Runtime::Host(runtime) => runtime.close_session(session_id).await,
+        }
+    }
+
     pub async fn hand_notices(
         &self,
         session_id: &str,
         wait: std::time::Duration,
     ) -> Result<crate::embedded::JobNotices, crate::embedded::CodeModeHostError> {
         match &self.inner {
-            Runtime::Native(_) => Ok(crate::embedded::JobNotices::default()),
+            Runtime::Native(runtime) => match &runtime.executors {
+                Some(executors) => {
+                    nanocode_code_mode::embedded::CodeModeHost::notices(executors, session_id, wait)
+                        .await
+                }
+                None => Ok(crate::embedded::JobNotices::default()),
+            },
             Runtime::Host(runtime) => runtime.hand_notices(session_id, wait).await,
         }
     }

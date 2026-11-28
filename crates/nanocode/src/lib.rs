@@ -23,14 +23,14 @@ pub use nanocode_backend_claude::ClaudeHarness;
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
         AntigravityHarness, Auth, AuthMethod, CacheConfig, Client, ClientError, DEFAULT_MODEL,
-        Endpoint, FAMILY, Failure, GoogleAuth, GoogleConfig, PLAN_CALLBACK_PATH,
-        PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND, PLAN_STATE_FILE,
-        PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin, PlanStorage, PlanStore,
-        Probe, Profile, Project, ProjectSource, Projects, RetryPolicy, Route, SETUP_COMMAND,
-        SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND, SUBSCRIPTION_REDIRECT_URI, Saved, Store,
-        SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
-        SubscriptionStore, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
-        vertex_base_url,
+        Endpoint, FAMILY, Failure, GoogleAuth, GoogleConfig, HOST_TOOLS, LocalFiles,
+        PLAN_CALLBACK_PATH, PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND,
+        PLAN_STATE_FILE, PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin,
+        PlanStorage, PlanStore, Probe, Profile, Project, ProjectSource, Projects, RetryPolicy,
+        Route, SETUP_COMMAND, SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND,
+        SUBSCRIPTION_REDIRECT_URI, Saved, Store, SubscriptionAuth, SubscriptionCredentials,
+        SubscriptionLogin, SubscriptionStorage, SubscriptionStore, USER_AGENT_SUBSCRIPTION,
+        VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE, host_tools, vertex_base_url,
     };
 
     pub trait GoogleBuilder {
@@ -155,12 +155,12 @@ pub fn session_store<S: durability::StateStore + 'static>(
 
 pub mod turnlog {
     pub use nanocode_agent::{
-        ChildScope, Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact, Moved, OneLog,
-        OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes, Probing, ServedStore,
-        Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals, ThreadLog,
-        ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState, ThreadStore,
-        ThreadTurns, ThreadWakes, WakeError, Window, facts_sim, import_sim, session_log_sim,
-        child_scope, thread_history, thread_scope_sim,
+        ChildScope, Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact,
+        Moved, OneLog, OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes, Probing,
+        ServedStore, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals,
+        ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState,
+        ThreadStore, ThreadTurns, ThreadWakes, WakeError, Window, child_scope, facts_sim,
+        import_sim, session_log_sim, thread_history, thread_scope_sim,
     };
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;

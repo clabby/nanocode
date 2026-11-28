@@ -14,6 +14,7 @@ mod request;
 mod search;
 #[doc(hidden)]
 pub mod sim;
+mod tools;
 mod turn;
 
 pub use durability::AntigravityCheckpointFormat;
@@ -30,4 +31,6 @@ pub use nanocode_backend_antigravity_client::{
     SubscriptionStorage, SubscriptionStore, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION,
     VERTEX_SERVICE, vertex_base_url,
 };
+pub use nanocode_backend_antigravity_tools::LocalFiles;
 pub use profile::Profile;
+pub use tools::{HOST_TOOLS, host_tools};

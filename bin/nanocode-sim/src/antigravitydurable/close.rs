@@ -206,8 +206,7 @@ fn engine(shell: &Arc<SharedShell>) -> Engine {
         shell,
         Arc::new(NoFiles),
         std::path::PathBuf::from("/sim/workspace"),
-        std::path::PathBuf::from(format!("/sim/brain/{CONVERSATION}")),
-        CONVERSATION.to_owned(),
+        std::path::PathBuf::from("/sim/app_data"),
         None,
     )
 }
@@ -216,9 +215,16 @@ fn command(line: &str) -> Value {
     json!({"CommandLine": line, "toolSummary": "Simulated command", "WaitMsBeforeAsync": 500})
 }
 
-async fn background(engine: &Engine, line: &str, step: u64) -> Result<(), String> {
-    match engine.call("run_command", &command(line), step).await {
-        Outcome::Background(_) => Ok(()),
+async fn background(engine: &Engine, line: &str) -> Result<String, String> {
+    match engine
+        .call(CONVERSATION, "run_command", &command(line))
+        .await
+    {
+        Outcome::Background(text) => text
+            .split_once("task id: ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{line}: the reply names no task id")),
         other => Err(format!("{line}: ended as {other:?}, not a background task")),
     }
 }
@@ -226,15 +232,16 @@ async fn background(engine: &Engine, line: &str, step: u64) -> Result<(), String
 async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), String> {
     let closing = engine(&shell);
     let sibling = engine(&shell);
-    if Rng::derive(seed, "antigravity close order").chance(500_000) {
-        background(&closing, LOST, 1).await?;
-        background(&sibling, "sibling first", 1).await?;
+    let first = if Rng::derive(seed, "antigravity close order").chance(500_000) {
+        let first = background(&closing, LOST).await?;
+        background(&sibling, "sibling first").await?;
+        first
     } else {
-        background(&sibling, "sibling first", 1).await?;
-        background(&closing, LOST, 1).await?;
-    }
-    background(&closing, REUSED, 2).await?;
-    background(&closing, FOLLOWED, 3).await?;
+        background(&sibling, "sibling first").await?;
+        background(&closing, LOST).await?
+    };
+    background(&closing, REUSED).await?;
+    background(&closing, FOLLOWED).await?;
     let (Some(lost), Some(reused), Some(followed)) =
         (shell.id(LOST), shell.id(REUSED), shell.id(FOLLOWED))
     else {
@@ -247,7 +254,7 @@ async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), Str
         .answered_after(reused, |launch| launch.live = false)
         .await;
     shell.reuse.set(usize::try_from(reused - 1).ok());
-    background(&sibling, "sibling reuser", 2).await?;
+    background(&sibling, "sibling reuser").await?;
     if shell.id("sibling reuser") != Some(reused) {
         return Err(format!(
             "{start:?}: the sibling did not reuse session {reused}"
@@ -260,7 +267,9 @@ async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), Str
         let held = Arc::clone(&held);
         let returned = Arc::clone(&returned);
         nanocode_platform::spawn(async move {
-            let outcome = closing.call("run_command", &command(HELD), 4).await;
+            let outcome = closing
+                .call(CONVERSATION, "run_command", &command(HELD))
+                .await;
             held.set(Some(outcome));
             returned.fire();
         });
@@ -272,7 +281,7 @@ async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), Str
             nanocode_platform::sleep(POLL).await;
         }
     }
-    closing.shutdown().await;
+    closing.close(CONVERSATION).await;
     let asked = shell.read(followed).map(|launch| launch.asked);
     let left = shell.live(CLOSING);
     if !left.is_empty() {
@@ -302,7 +311,9 @@ async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), Str
     let blanket = shell.blanket.load(Ordering::Acquire);
     let sibling_live = shell.live(SIBLING).len();
     let foreign = shell.foreign.get();
-    sibling.shutdown().await;
+    let reopened = background(&closing, "closing reopened").await?;
+    closing.close(CONVERSATION).await;
+    sibling.close(CONVERSATION).await;
     let sibling_left = shell.live(SIBLING);
     shell.end_all();
     if blanket > 0 {
@@ -322,6 +333,11 @@ async fn run(seed: u64, start: Start, shell: Arc<SharedShell>) -> Result<(), Str
     }
     if !foreign.is_empty() {
         return Err(format!("{start:?}: {}", foreign.join("; ")));
+    }
+    if reopened == first {
+        return Err(format!(
+            "{start:?}: antigravity_steps_repeat: the reopened agent reused task id {first}"
+        ));
     }
     if !sibling_left.is_empty() {
         return Err(format!(

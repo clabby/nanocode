@@ -10,8 +10,7 @@ use nanocode_backend_antigravity_client::{
     CacheConfig, Endpoint, GoogleConfig, RetryPolicy, Sender,
 };
 use nanocode_durability::CheckpointFormat;
-use nanocode_process_contracts::{FileHost, ShellExecutor};
-use std::collections::BTreeSet;
+use nanocode_process_contracts::ShellExecutor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,12 +29,9 @@ pub struct AntigravityHarness {
     workspace: Option<Arc<Path>>,
     app_data: Option<std::path::PathBuf>,
     sender: Option<Arc<dyn Sender>>,
-    files: Option<Arc<dyn FileHost>>,
-    shell: Option<Arc<dyn ShellExecutor>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
     connection: Arc<nanocode_sync::OnceCell<Connection>>,
-    withheld_tools: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -101,28 +97,6 @@ impl AntigravityHarness {
     #[must_use]
     pub fn sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.sender = Some(sender);
-        self
-    }
-
-    #[must_use]
-    pub fn files(mut self, files: Arc<dyn FileHost>) -> Self {
-        self.files = Some(files);
-        self
-    }
-
-    #[must_use]
-    pub fn shell(mut self, shell: Arc<dyn ShellExecutor>) -> Self {
-        self.shell = Some(shell);
-        self
-    }
-
-    #[must_use]
-    pub fn without_builtin_tools(
-        mut self,
-        names: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.withheld_tools
-            .extend(names.into_iter().map(Into::into));
         self
     }
 
@@ -219,25 +193,15 @@ impl AntigravityHarness {
         explicit: Option<Lineage>,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
-        use crate::nanotools::{NanoTools, Steps, builtin_tools};
+        use crate::nanotools::NanoTools;
         use crate::profile::Profile;
         use crate::request::{Ids, Prefix};
         use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
         use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
         use nanocode_backend_antigravity_client::{Client, ExplicitCache};
-        use nanocode_backend_antigravity_tools::{Engine, NAMES};
         use nanocode_tool_contracts::ToolCollection as _;
-        use nanocode_tool_host::{ToolExposure, Tools, runtime::ToolRuntime};
+        use nanocode_tool_host::{ToolExposure, runtime::ToolRuntime};
         let invalid = |error: String| NanocodeError::InvalidRequest(error);
-        if let Some(name) = self
-            .withheld_tools
-            .iter()
-            .find(|name| !NAMES.contains(&name.as_str()))
-        {
-            return Err(invalid(format!(
-                "unknown Antigravity built-in tool {name:?}"
-            )));
-        }
         let RuntimeRequest {
             request: mut spec,
             settings,
@@ -412,31 +376,22 @@ impl AntigravityHarness {
             .clone()
             .unwrap_or_else(|| home(&workspace).join(".nanocode").join("antigravity"));
         let brain = app_data.join("brain").join(&session);
-        let shell = match self.shell.clone() {
-            Some(shell) => shell,
-            None => default_shell(services.as_ref())?,
-        };
-        let files = self
-            .files
-            .clone()
-            .unwrap_or_else(|| Arc::new(nanocode_backend_antigravity_tools::LocalFiles));
-        let search = crate::search::GoogleSearch {
-            client: client.clone(),
-            model: profile.model.clone(),
-        };
-        let engine = Engine::new(
-            shell,
-            files,
-            workspace.to_path_buf(),
-            brain.clone(),
-            session.clone(),
-            Some(Arc::new(search)),
-        );
-        engine.keep_step_files(durable.is_none());
-        let steps = Steps::default();
         let selected = match &settings.tools {
             Some(tools) => tools.materialize(handle.clone()),
-            None => Tools::builder().without_defaults().build(),
+            None if crate::sim::mutated(crate::sim::Mutation::DefaultToolsMissing) => {
+                nanocode_tool_host::Tools::builder()
+                    .without_defaults()
+                    .build()
+            }
+            None => crate::tools::default_tools(
+                workspace.to_path_buf(),
+                app_data.clone(),
+                default_shell(services.as_ref())?,
+                Arc::new(crate::search::GoogleSearch {
+                    client: client.clone(),
+                    model: profile.model.clone(),
+                }),
+            ),
         }
         .map_err(|error| invalid(error.to_string()))?;
         let selected = services
@@ -461,52 +416,12 @@ impl AntigravityHarness {
                 .map_err(|error| invalid(error.to_string()))?,
             false => selected,
         };
-        let exposure = selected.exposure();
-        let code_mode = exposure.is_available_in_code_mode()
-            && (cfg!(not(target_family = "wasm")) || selected.has_code_mode_host());
-        let direct_builtins = match exposure {
-            ToolExposure::DirectOnly | ToolExposure::DirectAndCodeMode => true,
-            ToolExposure::CodeModeOnly => !code_mode,
-            ToolExposure::Hidden => false,
-        };
-        let selected = selected.add_shared_tools(additive)?;
-        let available = NAMES
-            .into_iter()
-            .filter(|name| !self.withheld_tools.contains(*name))
-            .collect::<Vec<_>>();
-        let selected = if code_mode {
-            let mut builder = selected.into_builder();
-            for tool in builtin_tools(
-                available.iter().copied(),
-                &engine,
-                &steps,
-                profile.claude_read_file,
-            )
-            .map_err(invalid)?
-            {
-                builder = builder.tool_with_exposure(tool, ToolExposure::CodeModeOnly);
-            }
-            builder
-                .build()
-                .map_err(|error| invalid(error.to_string()))?
-        } else {
-            selected
-        };
         let selected = selected
+            .add_shared_tools(additive)?
             .for_session(&handle.session_environment())
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
-        let top_level = if direct_builtins {
-            available.as_slice()
-        } else {
-            &[]
-        };
-        let nano = NanoTools::new(
-            runtime,
-            &session,
-            top_level.iter().copied(),
-            profile.claude_read_file,
-        );
+        let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
         let skills = skills(&workspace);
         let system = crate::prompts::system(&crate::prompts::Environment {
             os: OS,
@@ -545,9 +460,7 @@ impl AntigravityHarness {
             profile,
             prefix,
             ids,
-            engine,
             nano,
-            steps,
             model,
             thinking,
             session,
@@ -721,7 +634,8 @@ fn default_shell(
     _services: &dyn nanocode_agent_config::configuration::HostServices,
 ) -> Result<Arc<dyn ShellExecutor>> {
     Err(NanocodeError::InvalidRequest(
-        "the antigravity harness on wasm needs a host shell: AntigravityHarness::shell".into(),
+        "the antigravity harness on wasm needs its tools from the host: antigravity::host_tools"
+            .into(),
     ))
 }
 

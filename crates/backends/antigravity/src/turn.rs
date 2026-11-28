@@ -10,7 +10,7 @@ use nanocode_agent_core::{
 };
 use nanocode_backend_antigravity_client::{ClientError, Content, FunctionCall, Part, Reply};
 use nanocode_backend_antigravity_tools::{
-    Outcome, REMINDER, local_timestamp, system_message, with_header,
+    REMINDER, local_timestamp, system_message, truncate, with_header,
 };
 use nanocode_durability::{BeginStep, EncodedPayload, OwnerWrite, StepRecovery, agent_error};
 use nanocode_http::layer::origin::Origin;
@@ -176,12 +176,6 @@ impl State {
 }
 
 impl Inner {
-    pub(crate) fn mark_steps(&self, state: &mut State) {
-        if !crate::sim::mutated(crate::sim::Mutation::NestedStepsForgotten) {
-            state.step = state.step.max(self.config.steps.current());
-        }
-    }
-
     pub(crate) fn origin(&self, context: Option<Arc<str>>) -> Origin {
         if crate::sim::mutated(crate::sim::Mutation::OriginMissing) {
             return Origin::default();
@@ -442,7 +436,6 @@ impl Inner {
             &local_timestamp(Self::now()),
             &requests,
             summary.trim(),
-            &self.config.engine.snapshots(),
             self.config.logs.is_some(),
         );
         state.contents = vec![Content::user(vec![Part::text(text.clone())])];
@@ -480,43 +473,29 @@ impl Inner {
         &self,
         name: &str,
         args: &Value,
-        step: u64,
         context: ToolContext<'_>,
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> (&'static str, String) {
         let created = Self::now();
-        let engine = &self.config.engine;
-        if self.config.nano.handles_builtin(name) {
-            return match engine.call(name, args, step).await {
-                Outcome::Output(body) => {
-                    let full = with_header(created, Self::now(), &body);
-                    ("output", engine.finish_output(name, step, &full).await)
-                }
-                Outcome::Background(text) => {
-                    let _ = engine.finish_output("read_file", step, &text).await;
-                    ("output", text)
-                }
-                Outcome::Error(error) => ("error", error),
-            };
-        }
-        if !self.config.nano.handles(name) {
+        let nano = &self.config.nano;
+        if !nano.handles(name) {
             return (
                 "error",
                 format!("Encountered error in tool validation: tool {name:?} not found"),
             );
         }
-        match self
-            .config
-            .nano
+        let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
+        match nano
             .call(name, args, context, events, model_call_index)
             .await
         {
-            Ok(body) if self.config.nano.is_code_mode(name) => ("output", body),
-            Ok(body) => {
-                let full = with_header(created, Self::now(), &body);
-                ("output", engine.finish_output(name, step, &full).await)
-            }
+            Ok(body) if own_format => ("output", body),
+            Ok(body) => (
+                "output",
+                truncate(&with_header(created, Self::now(), &body), None),
+            ),
+            Err(error) if own_format => ("error", error),
             Err(error) => (
                 "error",
                 format!("Encountered error in tool execution: {error}"),
@@ -525,11 +504,13 @@ impl Inner {
     }
 
     async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String) {
-        if self.config.nano.handles(name)
-            && let Some(recovered) = self.config.nano.recover(name, context).await
+        let nano = &self.config.nano;
+        if nano.handles(name)
+            && let Some(recovered) = nano.recover(name, context).await
         {
             return match recovered {
                 Ok(body) => ("output", body),
+                Err(error) if nano.is_code_mode(name) || nano.is_builtin(name) => ("error", error),
                 Err(error) => (
                     "error",
                     format!("Encountered error in tool execution: {error}"),
@@ -549,14 +530,11 @@ impl Inner {
         )));
     }
 
-    fn deliver_idle(&self, state: &mut State) -> bool {
-        let messages = self.config.engine.take_messages();
-        let delivered = !messages.is_empty();
-        for message in messages {
+    fn deliver_idle(state: &mut State, notices: Vec<String>) -> bool {
+        let delivered = !notices.is_empty();
+        for notice in notices {
             state.step += 1;
-            state.push(Content::user(vec![Part::text(system_message(
-                &message.render(),
-            ))]));
+            state.push(Content::user(vec![Part::text(notice)]));
         }
         delivered
     }
@@ -663,13 +641,15 @@ impl Inner {
             if called || !turn.steers.get().is_empty() {
                 continue;
             }
-            let engine = &self.config.engine;
-            if !engine.has_urgent() && !engine.blocking() {
+            let mut pending = self.config.nano.notices(false).await;
+            if pending.notices.is_empty() && !pending.busy {
                 return Ok(());
             }
-            engine.wait().await;
+            while pending.notices.is_empty() && pending.busy && turn.steers.get().is_empty() {
+                pending = self.config.nano.notices(true).await;
+            }
             self.finish_execution(state);
-            if !self.deliver_idle(state) {
+            if !Self::deliver_idle(state, pending.notices) {
                 if turn.steers.get().is_empty() {
                     return Ok(());
                 }
@@ -834,13 +814,7 @@ impl Inner {
             .map(|content| crate::record::call_ids(id, call_index, &content.parts))
             .unwrap_or_default();
         for (index, call) in calls.iter().enumerate().skip(start) {
-            state.step = match crate::sim::mutated(crate::sim::Mutation::StepsUnreserved) {
-                true => {
-                    self.config.steps.raise(state.step + 1);
-                    state.step + 1
-                }
-                false => self.config.steps.next_after(state.step),
-            };
+            state.step += 1;
             let call_id = ids[index].clone();
             let recover = recovering && index == start;
             let settled = match recover {
@@ -860,13 +834,10 @@ impl Inner {
                         json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
                     );
                     self.fact_intent(id, &call_id, &call.name).await?;
-                    self.execute(
-                        &call.name, &call.args, state.step, context, events, call_index,
-                    )
-                    .await
+                    self.execute(&call.name, &call.args, context, events, call_index)
+                        .await
                 }
             };
-            self.mark_steps(state);
             self.fact_result(&call_id, key, &body).await?;
             emit(
                 events,
@@ -881,10 +852,10 @@ impl Inner {
             }
         }
         let mut responses = std::mem::take(&mut state.progress.responses);
-        for message in self.config.engine.take_messages() {
+        for notice in self.config.nano.notices(false).await.notices {
             state.step += 1;
             if let Some(last) = responses.last_mut() {
-                append(last, &system_message(&message.render()));
+                append(last, &notice);
             }
         }
         state.streak = match calls.iter().filter(|call| !passive(call)).count() {

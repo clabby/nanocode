@@ -56,13 +56,7 @@ pub fn user_request(text: &str, local_time: &str, settings_change: Option<&str>)
     out
 }
 
-pub fn context_summary(
-    generated: &str,
-    requests: &[String],
-    summary: &str,
-    tasks: &[String],
-    logs: bool,
-) -> String {
+pub fn context_summary(generated: &str, requests: &[String], summary: &str, logs: bool) -> String {
     let requests = requests
         .iter()
         .enumerate()
@@ -72,12 +66,6 @@ pub fn context_summary(
     let mut out = format!(
         "<CONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\nThis summary was generated at {generated}.\n\n# User Requests\nThe following were the most recent user requests in chronological order:\n{requests}\n\n# Previous Session Summary:\n{summary}\n"
     );
-    if !tasks.is_empty() {
-        out.push_str(&format!(
-            "\n# Running Background Tasks\nThe following background tasks were still running when this summary was generated:\n{}\n",
-            tasks.join("\n")
-        ));
-    }
     if !logs {
         out.push_str("</CONTEXT_SUMMARY>");
         return out;

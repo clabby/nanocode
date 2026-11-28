@@ -1,24 +1,28 @@
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_backend_antigravity_client::Json;
-use nanocode_backend_antigravity_tools::{Engine, NAMES, Outcome, READ_FILE_CLAUDE, with_header};
-use nanocode_http::layer::origin::Origin;
-use nanocode_tool_contracts::Tool;
+use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
-use nanocode_tool_host::embedded::{
-    CodeModeObserver, CodeModeUpdate, HostFuture, OwnedToolContext,
-};
+use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
 use nanocode_tool_host::runtime::ToolRuntime;
-use nanocode_tool_host::{ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult};
+use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub struct NanoTools {
     runtime: ToolRuntime,
+    session: String,
     routes: BTreeMap<String, Route>,
-    builtins: Vec<&'static str>,
+    builtins: BTreeSet<String>,
+    policies: Vec<Arc<dyn CodeModeToolPolicy>>,
+    hold: Duration,
     pub declarations: Vec<String>,
+}
+
+pub struct Notices {
+    pub notices: Vec<String>,
+    pub busy: bool,
 }
 
 #[derive(Clone)]
@@ -97,143 +101,31 @@ impl CodeModeObserver for Observer<'_> {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct Steps(Arc<AtomicU64>);
-
-impl Steps {
-    pub fn next_after(&self, floor: u64) -> u64 {
-        let (Ok(previous) | Err(previous)) =
-            self.0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    Some(current.max(floor) + 1)
-                });
-        previous.max(floor) + 1
-    }
-
-    pub fn raise(&self, step: u64) {
-        self.0.fetch_max(step, Ordering::AcqRel);
-    }
-
-    pub fn current(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
+enum Builtin {
+    Pinned(&'static str),
+    Wrapped,
 }
 
-pub struct EngineTool {
-    name: &'static str,
-    definition: ToolDefinition,
-    engine: Engine,
-    steps: Steps,
-}
-
-impl Tool for EngineTool {
-    fn definition(&self) -> ToolDefinition {
-        self.definition.clone()
-    }
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> HostFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let args: Value = input.decode_json()?;
-            let step = self.steps.next_after(0);
-            let origin = Origin {
-                context: context
-                    .host_context()
-                    .map(Arc::from)
-                    .or_else(nanocode_http::layer::origin::current),
-                session: Some(Arc::from(context.session_id())),
-            };
-            let created = nanocode_platform::system_time();
-            let output = origin
-                .scope(async {
-                    match self.engine.call(self.name, &args, step).await {
-                        Outcome::Output(body) => {
-                            let full =
-                                with_header(created, nanocode_platform::system_time(), &body);
-                            ToolOutput::text(
-                                self.engine.finish_output(self.name, step, &full).await,
-                            )
-                        }
-                        Outcome::Background(text) => {
-                            let _ = self.engine.finish_output("read_file", step, &text).await;
-                            ToolOutput::text(text)
-                        }
-                        Outcome::Error(error) => ToolOutput::error(error),
-                    }
-                })
-                .await;
-            Ok(output)
-        })
-    }
-}
-
-pub fn builtin_tools(
-    names: impl IntoIterator<Item = &'static str>,
-    engine: &Engine,
-    steps: &Steps,
+fn builtin(
+    name: &str,
+    description: &str,
+    parameters: &Value,
     claude_read_file: bool,
-) -> Result<Vec<EngineTool>, String> {
-    names
-        .into_iter()
-        .map(|name| {
-            let raw = builtin_declaration(name, claude_read_file)
-                .ok_or_else(|| format!("no pinned declaration for the built-in tool {name:?}"))?;
-            let parsed: Value = serde_json::from_str(raw).map_err(|error| {
-                format!("the pinned declaration of {name:?} is unreadable: {error}")
-            })?;
-            let description = parsed["description"].as_str().unwrap_or_default();
-            let parameters = normalize_schema(parsed["parameters"].clone());
-            Ok(EngineTool {
-                name,
-                definition: ToolDefinition::function(name, description, parameters),
-                engine: engine.clone(),
-                steps: steps.clone(),
-            })
-        })
-        .collect()
-}
-
-fn builtin_declaration(name: &str, claude_read_file: bool) -> Option<&'static str> {
-    if name == "read_file" && claude_read_file {
-        Some(READ_FILE_CLAUDE.trim_end())
-    } else {
-        nanocode_backend_antigravity_tools::declaration(name)
+) -> Option<Builtin> {
+    let pinned = nanocode_backend_antigravity_tools::declaration(name)?;
+    let parsed: Value = serde_json::from_str(pinned).ok()?;
+    if parsed["description"].as_str() != Some(description) {
+        return None;
     }
-}
-
-fn normalize_schema(value: Value) -> Value {
-    let Value::Object(mut map) = value else {
-        return value;
-    };
-    if let Some(Value::String(kind)) = map.get_mut("type") {
-        *kind = kind.to_ascii_lowercase();
+    if crate::tools::normalize_schema(parsed["parameters"].clone()) != *parameters {
+        return Some(Builtin::Wrapped);
     }
-    for keyword in ["minLength", "maxLength", "minItems", "maxItems"] {
-        if let Some(Value::String(text)) = map.get(keyword)
-            && let Ok(number) = text.parse::<u64>()
-        {
-            map.insert(keyword.to_owned(), json!(number));
-        }
-    }
-    if let Some(Value::Object(properties)) = map.get_mut("properties") {
-        for property in properties.values_mut() {
-            let taken = std::mem::replace(property, Value::Null);
-            *property = normalize_schema(taken);
-        }
-    }
-    if let Some(items) = map.get_mut("items") {
-        let taken = std::mem::replace(items, Value::Null);
-        *items = normalize_schema(taken);
-    }
-    Value::Object(map)
+    Some(Builtin::Pinned(
+        match name == "read_file" && claude_read_file {
+            true => READ_FILE_CLAUDE.trim_end(),
+            false => pinned,
+        },
+    ))
 }
 
 fn declaration(name: &str, description: &str, schema: Value) -> String {
@@ -258,26 +150,15 @@ fn exec_schema() -> Value {
 }
 
 impl NanoTools {
-    pub fn new(
-        runtime: ToolRuntime,
-        session: &str,
-        direct_builtins: impl IntoIterator<Item = &'static str>,
-        claude_read_file: bool,
-    ) -> Self {
+    pub fn new(runtime: ToolRuntime, tools: &Tools, session: &str, claude_read_file: bool) -> Self {
         let mut routes = BTreeMap::new();
-        let mut builtins = Vec::new();
+        let mut builtins = BTreeSet::new();
         let mut declarations = Vec::new();
-        for name in direct_builtins {
-            if let Some(schema) = builtin_declaration(name, claude_read_file) {
-                builtins.push(name);
-                declarations.push(schema.to_owned());
-            }
-        }
-        let mut add = |name: String, description: &str, schema: Value, route: Route| {
-            if NAMES.contains(&name.as_str()) || routes.contains_key(&name) {
+        let mut add = |name: String, declared: String, route: Route| {
+            if routes.contains_key(&name) {
                 return;
             }
-            declarations.push(declaration(&name, description, schema));
+            declarations.push(declared);
             routes.insert(name, route);
         };
         for definition in flatten(runtime.model_specs(session)) {
@@ -290,30 +171,41 @@ impl NanoTools {
                 } => {
                     let schema =
                         serde_json::to_value(&parameters).unwrap_or(json!({"type": "object"}));
+                    let found = builtin(&name, &description, &schema, claude_read_file);
+                    if found.is_some() {
+                        builtins.insert(name.to_string());
+                    }
+                    let declared = match found {
+                        Some(Builtin::Pinned(pinned)) => pinned.to_owned(),
+                        Some(Builtin::Wrapped) | None => declaration(&name, &description, schema),
+                    };
                     let route = match &*name {
                         "wait" => Route::Wait,
                         _ => Route::Function(name.to_string()),
                     };
-                    add(name.to_string(), &description, schema, route);
+                    add(name.to_string(), declared, route);
                 }
                 ToolDefinition::Custom {
                     name, description, ..
                 } => {
-                    add(name.to_string(), &description, exec_schema(), Route::Exec);
+                    let declared = declaration(&name, &description, exec_schema());
+                    add(name.to_string(), declared, Route::Exec);
                 }
                 _ => {}
             }
         }
         Self {
             runtime,
+            session: session.to_owned(),
             routes,
             builtins,
+            policies: tools.code_mode_policies(),
+            hold: tools
+                .cell_yield()
+                .filter(|hold| !hold.is_zero())
+                .unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
             declarations,
         }
-    }
-
-    pub fn handles_builtin(&self, name: &str) -> bool {
-        self.builtins.contains(&name)
     }
 
     pub fn handles(&self, name: &str) -> bool {
@@ -359,15 +251,7 @@ impl NanoTools {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                let mut text = body_text(&execution.output);
-                for notification in execution.notifications {
-                    text.push_str("\n\n");
-                    text.push_str(&notification.text);
-                }
-                match execution.success {
-                    true => Ok(text),
-                    false => Err(text),
-                }
+                rendered(execution)
             }
             Route::Wait => {
                 let execution = self
@@ -375,11 +259,7 @@ impl NanoTools {
                     .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
                     .await
                     .map_err(|error| error.to_string())?;
-                let text = body_text(&execution.output);
-                match execution.success {
-                    true => Ok(text),
-                    false => Err(text),
-                }
+                rendered(execution)
             }
             Route::Function(target) => {
                 let raw =
@@ -410,6 +290,54 @@ impl NanoTools {
 
     pub async fn shutdown(&self) {
         self.runtime.control().cancel().await;
+        if !crate::sim::mutated(crate::sim::Mutation::CloseSkipped) {
+            self.runtime.close_session(&self.session).await;
+        }
+    }
+
+    pub fn is_builtin(&self, name: &str) -> bool {
+        self.builtins.contains(name)
+    }
+
+    pub async fn notices(&self, wait: bool) -> Notices {
+        let (mut notices, mut busy) = self.local();
+        if wait && notices.is_empty() && busy {
+            let waits = self
+                .policies
+                .iter()
+                .map(|policy| policy.session_notice(&self.session))
+                .collect::<Vec<_>>();
+            nanocode_sync::select! {
+                _ = nanocode_sync::future::select_all(waits) => {}
+                () = nanocode_platform::sleep(self.hold) => {}
+            }
+            (notices, busy) = self.local();
+        }
+        let hold = match wait && notices.is_empty() && !busy {
+            true => self.hold,
+            false => Duration::ZERO,
+        };
+        if let Ok(hand) = self.runtime.hand_notices(&self.session, hold).await {
+            notices.extend(hand.notices);
+            busy |= hand.busy;
+        }
+        Notices {
+            notices,
+            busy: busy && !crate::sim::mutated(crate::sim::Mutation::BusyIgnored),
+        }
+    }
+
+    fn local(&self) -> (Vec<String>, bool) {
+        let notices = self
+            .policies
+            .iter()
+            .flat_map(|policy| policy.session_notices(&self.session))
+            .collect();
+        let busy = self
+            .policies
+            .iter()
+            .any(|policy| policy.session_busy(&self.session));
+        (notices, busy)
     }
 
     pub async fn abandon(
@@ -427,11 +355,7 @@ impl NanoTools {
         match self.routes.get(name)? {
             Route::Exec | Route::Wait => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
-                let text = body_text(&execution.output);
-                Some(match execution.success {
-                    true => Ok(text),
-                    false => Err(text),
-                })
+                Some(rendered(execution))
             }
             Route::Function(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
@@ -469,6 +393,24 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
         }
     }
     flat
+}
+
+fn rendered(
+    execution: nanocode_tool_host::embedded::CodeModeExecution,
+) -> std::result::Result<String, String> {
+    let text = std::iter::once(body_text(&execution.output))
+        .chain(
+            execution
+                .notifications
+                .into_iter()
+                .map(|notification| notification.text),
+        )
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    match execution.success {
+        true => Ok(text),
+        false => Err(text),
+    }
 }
 
 pub(crate) fn body_text(body: &ToolOutputBody) -> String {

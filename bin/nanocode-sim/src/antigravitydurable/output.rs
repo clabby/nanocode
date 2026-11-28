@@ -14,8 +14,8 @@ const POLLS: usize = 40;
 const YIELD: Duration = Duration::from_millis(250);
 const SHELL_SESSION: i64 = 7;
 const CONVERSATION: &str = "sim-conversation";
-const TASK: &str = "sim-conversation/task-1";
-const BRAIN: &str = "/sim/brain";
+const APP_DATA: &str = "/sim/app_data";
+const BRAIN: &str = "/sim/app_data/brain";
 const PREVIEW_NOTICE: &str = "middle of the output truncated:\n";
 const MARKER_OPEN: &str = "\n<truncated ";
 const MARKER_CLOSE: &str = " bytes from the middle of the output>\n";
@@ -39,7 +39,11 @@ fn chunks(seed: u64) -> Vec<String> {
         .collect()
 }
 
-const fn reply(output: String, exit_code: Option<i32>, session_id: Option<i64>) -> ExecCommandResult {
+const fn reply(
+    output: String,
+    exit_code: Option<i32>,
+    session_id: Option<i64>,
+) -> ExecCommandResult {
     ExecCommandResult {
         error: None,
         chunk_id: None,
@@ -177,27 +181,27 @@ async fn run(shell: Arc<Flood>, ledger: Arc<Ledger>) -> Result<Replies, String> 
         shell,
         ledger,
         PathBuf::from("/sim/work"),
-        PathBuf::from(BRAIN),
-        CONVERSATION.to_owned(),
+        PathBuf::from(APP_DATA),
         None,
     );
     let command = json!({"CommandLine": "flood", "toolSummary": "flood", "WaitMsBeforeAsync": 500});
-    let Outcome::Background(start) = engine.call("run_command", &command, 1).await else {
+    let Outcome::Background(start) = engine.call(CONVERSATION, "run_command", &command).await
+    else {
         return Err("the command did not become a background task".to_owned());
     };
-    engine.wait().await;
-    let status = json!({"Action": "status", "TaskId": TASK});
-    let Outcome::Output(status) = engine.call("manage_task", &status, 2).await else {
+    let task = start
+        .split_once("task id: ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .ok_or("the start reply names no task id")?;
+    engine.noticed(CONVERSATION).await;
+    let status = json!({"Action": "status", "TaskId": task});
+    let Outcome::Output(status) = engine.call(CONVERSATION, "manage_task", &status).await else {
         return Err("manage_task status did not answer".to_owned());
     };
     Ok(Replies {
         start,
         status,
-        finish: engine
-            .take_messages()
-            .into_iter()
-            .map(|message| message.content)
-            .collect(),
+        finish: engine.take_notices(CONVERSATION),
     })
 }
 

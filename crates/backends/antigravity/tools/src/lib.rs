@@ -5,11 +5,11 @@ mod schedule;
 pub mod sim;
 mod validate;
 
-pub use engine::{Engine, Message, Outcome, WebSearch, WebSearchFuture};
+pub use engine::{Engine, Outcome, WebSearch, WebSearchFuture};
 pub use files::LocalFiles;
 pub use format::{
-    REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate_output,
-    with_header,
+    REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,
+    truncate_output, with_header,
 };
 pub use validate::validate;
 

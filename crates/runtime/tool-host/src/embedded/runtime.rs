@@ -478,6 +478,12 @@ impl EmbeddedToolRuntime {
         false
     }
 
+    pub async fn close_session(&self, session_id: &str) {
+        for policy in &self.policies {
+            policy.close_session(session_id).await;
+        }
+    }
+
     pub async fn hand_notices(
         &self,
         session_id: &str,

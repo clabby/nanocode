@@ -534,6 +534,12 @@ impl RemoteCodeModeHost {
     }
 
     #[must_use]
+    pub const fn job_notices(mut self, enabled: bool) -> Self {
+        self.job_notices = enabled;
+        self
+    }
+
+    #[must_use]
     pub fn barrier(mut self, barrier: Arc<dyn RemoteBarrier>) -> Self {
         self.barrier = Some(barrier);
         self

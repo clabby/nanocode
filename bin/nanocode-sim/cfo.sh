@@ -299,9 +299,12 @@ default_table='
 1 canary_antigravity_fact_sync_skipped canary:8 --scenario antigravity_durable --mutation antigravity_fact_sync_skipped
 1 canary_antigravity_steer_joins_responses canary:8 --scenario antigravity_durable --mutation antigravity_steer_joins_responses
 1 canary_antigravity_direct_tools_ignored canary:8 --scenario antigravity_durable --mutation antigravity_direct_tools_ignored
-1 canary_antigravity_nested_steps_forgotten canary:8 --scenario antigravity_durable --mutation antigravity_nested_steps_forgotten
+1 canary_antigravity_notices_dropped canary:8 --scenario antigravity_durable --mutation antigravity_notices_dropped
 1 canary_antigravity_nested_result_unparented canary:8 --scenario antigravity_durable --mutation antigravity_nested_result_unparented
-1 canary_antigravity_steps_unreserved canary:8 --scenario antigravity_durable --mutation antigravity_steps_unreserved
+1 canary_antigravity_busy_ignored canary:8 --scenario antigravity_durable --mutation antigravity_busy_ignored
+1 canary_antigravity_default_tools_missing canary:8 --scenario antigravity_durable --mutation antigravity_default_tools_missing
+1 canary_antigravity_close_skipped canary:8 --scenario antigravity_durable --mutation antigravity_close_skipped
+1 canary_antigravity_steps_repeat canary:8 --scenario antigravity_durable --mutation antigravity_steps_repeat
 4 inbox_stress pass --scenario inbox_stress
 2 inbox_stress_twice pass --scenario inbox_stress --twice
 1 canary_inbox_stress_cancel_skips_steer_guard canary:8 --scenario inbox_stress --mutation cancel_skips_steer_guard

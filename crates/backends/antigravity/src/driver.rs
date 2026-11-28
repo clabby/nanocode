@@ -1,4 +1,4 @@
-use crate::nanotools::{NanoTools, Steps};
+use crate::nanotools::NanoTools;
 use crate::profile::Profile;
 use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
@@ -13,7 +13,6 @@ use nanocode_agent_core::{
     input::{Prompt, PromptInput, UserInput},
 };
 use nanocode_backend_antigravity_client::{Client, Content, ExplicitCache, FunctionCall, Part};
-use nanocode_backend_antigravity_tools::Engine;
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_sync::{Atom, Signal};
 use serde::{Deserialize, Serialize};
@@ -30,9 +29,7 @@ pub struct Config {
     pub profile: Profile,
     pub prefix: Prefix,
     pub ids: Ids,
-    pub engine: Engine,
     pub nano: NanoTools,
-    pub steps: Steps,
     pub model: ModelSelection,
     pub thinking: Thinking,
     pub session: String,
@@ -441,7 +438,6 @@ impl Driver {
         {
             self.inner.set_thinking(thinking);
         }
-        self.inner.config.steps.raise(state.step);
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
         Ok(self)
@@ -453,7 +449,6 @@ impl Driver {
         state.push(Content::user(vec![Part::text(
             nanocode_backend_antigravity_tools::system_message(text),
         )]));
-        self.inner.config.steps.raise(state.step);
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
     }

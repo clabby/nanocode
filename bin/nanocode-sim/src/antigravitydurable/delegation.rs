@@ -10,7 +10,6 @@ struct DelegationWire {
     compacting: AtomicBool,
     compacted: AtomicU64,
     child: Atom<Option<String>>,
-    grounded: AtomicBool,
     wrong: Atom<Vec<String>>,
 }
 
@@ -34,13 +33,7 @@ impl DelegationSender {
             wire.check_compaction();
             vec![json!({"text": "Compaction summary"})]
         } else if !streaming {
-            let child = wire.child.get();
-            let session = child
-                .as_deref()
-                .ok_or("grounding ran before the child streamed")?;
-            wire.check(session, Some(TURN));
-            wire.grounded.store(true, Ordering::Release);
-            vec![json!({"text": "Grounding answer"})]
+            return Err("a session given its tools made a grounding request".to_owned());
         } else {
             let session = body["labels"]["cascade_id"]
                 .as_str()
@@ -55,12 +48,13 @@ impl DelegationSender {
                 .find(|decl| decl["name"].as_str() == Some("exec"))
                 .and_then(|decl| decl["description"].as_str())
                 .unwrap_or_default();
-            if !exec_description.contains("### `search_web`")
-                || !exec_description.contains("### `read_file`")
-                || !exec_description.contains("### `run_command`")
+            if !exec_description.contains("### `check_host`")
+                || ["read_file", "run_command", "search_web", "schedule"]
+                    .iter()
+                    .any(|name| exec_description.contains(&format!("### `{name}`")))
             {
                 return Err(
-                    "Code Mode antigravity exec description omitted built-in tools".to_owned(),
+                    "a session given its tools did not offer exactly those in Code Mode".to_owned(),
                 );
             }
             let contents = body["contents"]
@@ -87,7 +81,7 @@ impl DelegationSender {
                     vec![call(
                         "exec",
                         json!({"code": format!(
-                            "await tools.search_web({{query: 'Find a simulated result'}}); await tools.check_host({{}}); text(JSON.stringify(await tools.submit_result({{output: {OUTPUT:?}}})));"
+                            "await tools.check_host({{}}); text(JSON.stringify(await tools.submit_result({{output: {OUTPUT:?}}})));"
                         )}),
                     )]
                 } else {
@@ -226,9 +220,6 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if side.text() != SIDE {
         return Err(format!("the side question answered {:?}", side.text()));
-    }
-    if !wire.grounded.load(Ordering::Acquire) {
-        return Err("the child did not make a grounding request".to_owned());
     }
     if result.final_message != OUTPUT {
         return Err(result.final_message);

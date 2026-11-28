@@ -1,9 +1,10 @@
 mod cancel;
 mod close;
+mod defaults;
 mod delegation;
+mod notices;
 mod output;
 mod workspace;
-mod steps;
 
 use std::{
     collections::VecDeque,
@@ -81,13 +82,16 @@ pub enum AntigravityMutation {
     OutputKept,
     LogRewritten,
     DirectToolsIgnored,
-    NestedStepsForgotten,
+    NoticesDropped,
     NestedResultUnparented,
-    StepsUnreserved,
+    BusyIgnored,
+    DefaultToolsMissing,
+    CloseSkipped,
+    StepsRepeat,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 31] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -113,9 +117,12 @@ impl AntigravityMutation {
         Self::OutputKept,
         Self::LogRewritten,
         Self::DirectToolsIgnored,
-        Self::NestedStepsForgotten,
+        Self::NoticesDropped,
         Self::NestedResultUnparented,
-        Self::StepsUnreserved,
+        Self::BusyIgnored,
+        Self::DefaultToolsMissing,
+        Self::CloseSkipped,
+        Self::StepsRepeat,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -151,9 +158,12 @@ impl AntigravityMutation {
             Self::OutputKept => "antigravity_output_kept",
             Self::LogRewritten => "antigravity_log_rewritten",
             Self::DirectToolsIgnored => "antigravity_direct_tools_ignored",
-            Self::NestedStepsForgotten => "antigravity_nested_steps_forgotten",
+            Self::NoticesDropped => "antigravity_notices_dropped",
             Self::NestedResultUnparented => "antigravity_nested_result_unparented",
-            Self::StepsUnreserved => "antigravity_steps_unreserved",
+            Self::BusyIgnored => "antigravity_busy_ignored",
+            Self::DefaultToolsMissing => "antigravity_default_tools_missing",
+            Self::CloseSkipped => "antigravity_close_skipped",
+            Self::StepsRepeat => "antigravity_steps_repeat",
         }
     }
 
@@ -174,10 +184,12 @@ impl AntigravityMutation {
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
             Self::AbandonKeepsFold => Production::AbandonKeepsFold,
             Self::DirectToolsIgnored => Production::DirectToolsIgnored,
-            Self::NestedStepsForgotten => Production::NestedStepsForgotten,
+            Self::NoticesDropped => Production::NoticesDropped,
             Self::NestedResultUnparented => Production::NestedResultUnparented,
-            Self::StepsUnreserved => Production::StepsUnreserved,
             Self::IgnoreWorkspaceOverride => Production::IgnoreWorkspaceOverride,
+            Self::BusyIgnored => Production::BusyIgnored,
+            Self::DefaultToolsMissing => Production::DefaultToolsMissing,
+            Self::CloseSkipped => Production::CloseSkipped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::CloseEndsWholeShell
@@ -186,7 +198,8 @@ impl AntigravityMutation {
             | Self::CloseKeepsPolling
             | Self::OwnerIsConversation
             | Self::OutputKept
-            | Self::LogRewritten => Production::None,
+            | Self::LogRewritten
+            | Self::StepsRepeat => Production::None,
         }
     }
 
@@ -217,9 +230,12 @@ impl AntigravityMutation {
             | Self::OutputKept
             | Self::LogRewritten
             | Self::DirectToolsIgnored
-            | Self::NestedStepsForgotten
+            | Self::NoticesDropped
             | Self::NestedResultUnparented
-            | Self::StepsUnreserved => Types::None,
+            | Self::BusyIgnored
+            | Self::DefaultToolsMissing
+            | Self::CloseSkipped
+            | Self::StepsRepeat => Types::None,
         }
     }
 
@@ -232,6 +248,7 @@ impl AntigravityMutation {
             Self::OwnerIsConversation => ToolsMutation::OwnerIsConversation,
             Self::OutputKept => ToolsMutation::OutputKept,
             Self::LogRewritten => ToolsMutation::LogRewritten,
+            Self::StepsRepeat => ToolsMutation::StepsRepeat,
             _ => ToolsMutation::None,
         }
     }
@@ -632,8 +649,18 @@ impl nanocode::BackendKind for Gemini {
     }
 }
 
+fn agy_tools() -> Tools {
+    nanocode::antigravity::host_tools(
+        std::env::temp_dir(),
+        std::env::temp_dir().join("nanocode-sim-antigravity"),
+        Arc::new(NoFiles),
+        Arc::new(NoShell),
+    )
+    .expect("the antigravity host tools build")
+}
+
 fn tools(wire: &Arc<Wire>, gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>) -> Tools {
-    let mut builder = Tools::builder().without_defaults();
+    let mut builder = agy_tools().into_builder();
     for name in [HOLD, QUICK[0], QUICK[1]] {
         builder = builder.tool(nanocode::FunctionTool::new(
             name,
@@ -662,8 +689,6 @@ fn harness(sender: Arc<dyn nanocode_http::layer::Sender>, direct: bool) -> Antig
             notice: None,
         })
         .sender(sender)
-        .shell(Arc::new(NoShell))
-        .files(Arc::new(NoFiles))
         .app_data(std::env::temp_dir().join("nanocode-sim-antigravity"))
 }
 
@@ -1146,9 +1171,15 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.cases += 2;
     stats.epochs += 2;
     wrong.extend(errors);
-    let (calls, errors) = steps::simulate(seed);
+    let (calls, errors) = notices::simulate(seed);
     stats.cases += 1;
-    stats.epochs += 2;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = defaults::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

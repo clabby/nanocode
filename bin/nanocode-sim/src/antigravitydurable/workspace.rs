@@ -3,7 +3,7 @@ use nanocode::{Agent, ModelSelection, agent::SpawnOptions};
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, ProcessFuture, ShellExecutor, WriteStdin,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const RUNTIME: &str = "/";
 const OVERRIDE: &str = "/nanocode-sim/antigravity-workspace";
@@ -126,18 +126,20 @@ fn runtime_for(
         .http_layer(NoCodexInference)
         .build()
         .map_err(|error| error.to_string())?;
-    let antigravity = harness(model, true).shell(Arc::new(ProbeShell));
-    let antigravity = if override_path {
-        antigravity.workspace(OVERRIDE)
-    } else {
-        antigravity
+    let antigravity = harness(model, true);
+    let (antigravity, workspace) = match override_path {
+        true => (antigravity.workspace(OVERRIDE), OVERRIDE),
+        false => (antigravity, RUNTIME),
     };
     Nanocode::builder()
         .tools(
-            Tools::builder()
-                .without_defaults()
-                .build()
-                .map_err(|error| error.to_string())?,
+            nanocode::antigravity::host_tools(
+                PathBuf::from(workspace),
+                std::env::temp_dir().join("nanocode-sim-antigravity"),
+                Arc::new(NoFiles),
+                Arc::new(ProbeShell),
+            )
+            .map_err(|error| error.to_string())?,
         )
         .runner_management(false)
         .workspace(RUNTIME)

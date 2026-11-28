@@ -628,6 +628,7 @@ impl RoutedTool {
         let input = match input {
             ToolInput::Function(raw) => {
                 let mut value: Value = serde_json::from_str(raw.get())?;
+                let mut translated = None;
                 if cua(name) {
                     let workdir = value
                         .get("workdir")
@@ -705,6 +706,8 @@ impl RoutedTool {
                         "path"
                     } else if value.get("file_path").is_some() {
                         "file_path"
+                    } else if value.get("Path").is_some() {
+                        "Path"
                     } else {
                         "workdir"
                     };
@@ -715,6 +718,7 @@ impl RoutedTool {
                         for (index, route) in routes.iter().enumerate() {
                             if let Ok(relative) = path.strip_prefix(route.mount()) {
                                 selected = Some(index);
+                                translated = Some(key);
                                 value[key] = route
                                     .workspace
                                     .join(relative)
@@ -728,7 +732,10 @@ impl RoutedTool {
                 }
                 if let Some(index) = selected {
                     let route = &routes[index];
-                    for key in ["path", "file_path"] {
+                    for key in ["path", "file_path", "Path"] {
+                        if translated == Some(key) {
+                            continue;
+                        }
                         if let Some(path) = value.get(key).and_then(Value::as_str) {
                             let path = normalize(Path::new(path))?;
                             if let Ok(relative) = path.strip_prefix(route.mount()) {
@@ -1069,7 +1076,7 @@ impl crate::DynamicToolProvider for RunnerProvider {
             let output: Option<crate::ToolOutput> = {
                 let snapshot = self.snapshot();
                 let provider = self.local_provider(&snapshot, name)?;
-                let key = ["workdir", "cwd", "path", "file_path"]
+                let key = ["workdir", "cwd", "path", "file_path", "Path"]
                     .into_iter()
                     .find(|key| input.get(key).is_some());
                 if let Some(path) = key.and_then(|key| input.get(key)).and_then(Value::as_str) {
