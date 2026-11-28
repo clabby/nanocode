@@ -21,6 +21,8 @@ const STEER_STATE_FORMAT: u8 = 9;
 
 const INDEX_STATE_FORMAT: u8 = 10;
 
+const STEER_INDEX_STATE_FORMAT: u8 = 11;
+
 const RECEIPT_PAGE: usize = 16;
 
 const RECEIPT_LEAF: usize = 1;
@@ -553,6 +555,13 @@ impl SealedIndex {
         })
     }
 
+    fn insert_operation(&mut self, operation_id: &str, operation: &OperationState, position: u64) {
+        self.insert(operation_id, position);
+        for message_id in operation.steer_receipts.keys() {
+            self.insert(message_id, position);
+        }
+    }
+
     fn insert(&mut self, operation_id: &str, position: u64) {
         let filter = Self::filter_of(position);
         while self.filters.len() <= filter {
@@ -718,6 +727,8 @@ pub struct JournalState {
     sealing: Vec<OperationState>,
     inline_steers: bool,
     unindexed: bool,
+    steers_indexed: bool,
+    steers_unlabeled: bool,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -790,16 +801,17 @@ struct RetainedCheckpointRef<'a, R> {
 }
 
 impl JournalState {
-    pub const NEWEST_FORMAT: u8 = INDEX_STATE_FORMAT;
+    pub const NEWEST_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
-        if !(RECEIPT_STATE_FORMAT..=INDEX_STATE_FORMAT).contains(&format) {
+        if !(RECEIPT_STATE_FORMAT..=STEER_INDEX_STATE_FORMAT).contains(&format) {
             return Err(Error::InvalidState(format!(
-                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {INDEX_STATE_FORMAT})"
+                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {STEER_INDEX_STATE_FORMAT})"
             )));
         }
         self.inline_steers = format < STEER_STATE_FORMAT;
         self.unindexed = format < INDEX_STATE_FORMAT;
+        self.steers_unlabeled = format < STEER_INDEX_STATE_FORMAT;
         if self.unindexed {
             self.sealed.index = None;
         }
@@ -862,6 +874,19 @@ impl JournalState {
     }
 
     #[must_use]
+    pub fn receipts_exclude_steer(&self, message_id: &str) -> bool {
+        self.unloaded == 0 || (self.steers_indexed && self.sealed.excludes(message_id))
+    }
+
+    fn archive_index(&self) -> SealedIndex {
+        let mut index = SealedIndex::default();
+        for (position, (operation_id, operation)) in (0..).zip(self.archive.operations.iter()) {
+            index.insert_operation(operation_id, operation, position);
+        }
+        index
+    }
+
+    #[must_use]
     pub fn first_receipt_page(&self) -> Option<EncodedPayload> {
         if self.unloaded == 0 {
             return None;
@@ -902,6 +927,27 @@ impl JournalState {
             return Vec::new();
         }
         self.sealed.levels.iter().flatten().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn receipt_pages_oldest_first(&self) -> Vec<EncodedPayload> {
+        if self.unloaded == 0 {
+            return Vec::new();
+        }
+        self.sealed.levels.iter().rev().flatten().cloned().collect()
+    }
+
+    pub fn receipt_page(
+        page: &EncodedPayload,
+    ) -> Result<(BTreeMap<String, OperationState>, Vec<EncodedPayload>)> {
+        let ReceiptPage { operations, pages } = page.decode()?;
+        if operations.is_empty() == pages.is_empty() {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt page {} must hold either receipts or pages",
+                page.key()
+            )));
+        }
+        Ok((operations, pages))
     }
 
     pub fn absorb_receipt_pages(
@@ -966,12 +1012,15 @@ impl JournalState {
                 "receipts cannot be sealed before the sealed pages are loaded".to_owned(),
             ));
         }
-        if self.sealed.index.is_none() && !self.unindexed {
-            let mut index = SealedIndex::default();
-            for (position, operation_id) in (0..).zip(self.archive.operations.keys()) {
-                index.insert(operation_id, position);
-            }
-            self.sealed.index = Some(index);
+        let rebuilt = self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0);
+        if rebuilt && !self.unindexed {
+            assert_eq!(
+                self.archive.operations.len() as u64,
+                self.sealed.count,
+                "a sealed index is built over every sealed operation"
+            );
+            self.sealed.index = Some(self.archive_index());
+            self.steers_indexed = true;
         }
         let mut head = self
             .operations
@@ -1006,7 +1055,12 @@ impl JournalState {
             }
             if let Some(index) = &mut self.sealed.index {
                 for (position, operation_id) in (self.sealed.count..).zip(chunk) {
-                    index.insert(operation_id, position);
+                    let operation = self.operations.get(operation_id).ok_or_else(|| {
+                        Error::InvalidState(format!(
+                            "sealed operation {operation_id} left the head before its index"
+                        ))
+                    })?;
+                    index.insert_operation(operation_id, operation, position);
                 }
             }
             self.sealed.count += chunk.len() as u64;
@@ -1143,7 +1197,13 @@ impl JournalState {
     pub fn checkpoint_payload<R: serde::Serialize>(&self, session: Option<&R>) -> Result<String> {
         serde_json::to_string(&RetainedCheckpointRef {
             nanocode_durable_state: DurableCheckpointRef {
-                format: if self.sealed.index.is_some() && !self.sealed.is_empty() {
+                format: if self.sealed.index.is_some()
+                    && !self.sealed.is_empty()
+                    && self.steers_indexed
+                    && !self.steers_unlabeled
+                {
+                    STEER_INDEX_STATE_FORMAT
+                } else if self.sealed.index.is_some() && !self.sealed.is_empty() {
                     INDEX_STATE_FORMAT
                 } else if self.seals_steers() {
                     STEER_STATE_FORMAT
@@ -1224,7 +1284,8 @@ impl JournalState {
             || checkpoint.format == HEAD_STATE_FORMAT
             || checkpoint.format == RECEIPT_STATE_FORMAT
             || checkpoint.format == STEER_STATE_FORMAT
-            || checkpoint.format == INDEX_STATE_FORMAT)
+            || checkpoint.format == INDEX_STATE_FORMAT
+            || checkpoint.format == STEER_INDEX_STATE_FORMAT)
         {
             return Err(Error::InvalidState(format!(
                 "unsupported state format {}",
@@ -1234,7 +1295,9 @@ impl JournalState {
         if sealed.through > revision
             || sealed.count > sealed.through
             || sealed.is_empty() != sealed.levels.iter().all(Vec::is_empty)
-            || (checkpoint.format == INDEX_STATE_FORMAT && !sealed.is_empty())
+            || ((checkpoint.format == INDEX_STATE_FORMAT
+                || checkpoint.format == STEER_INDEX_STATE_FORMAT)
+                && !sealed.is_empty())
                 != sealed.index.is_some()
             || sealed
                 .index
@@ -1278,11 +1341,13 @@ impl JournalState {
             latest_checkpoint,
             unloaded: sealed.count,
             resident: 0,
+            steers_indexed: sealed.is_empty() || checkpoint.format == STEER_INDEX_STATE_FORMAT,
             sealed,
             staged: Vec::new(),
             sealing: Vec::new(),
             inline_steers: false,
             unindexed: false,
+            steers_unlabeled: false,
         };
         for (operation_id, operation) in &state.operations {
             if matches!(

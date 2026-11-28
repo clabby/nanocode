@@ -283,6 +283,11 @@ default_table='
 1 canary_antigravity_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_origin_missing
 1 canary_antigravity_compaction_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_origin_missing
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
+1 canary_antigravity_close_ends_whole_shell canary:8 --scenario antigravity_durable --mutation antigravity_close_ends_whole_shell
+1 canary_antigravity_close_forgets_late_command canary:8 --scenario antigravity_durable --mutation antigravity_close_forgets_late_command
+1 canary_antigravity_failed_poll_releases canary:8 --scenario antigravity_durable --mutation antigravity_failed_poll_releases
+1 canary_antigravity_close_keeps_polling canary:8 --scenario antigravity_durable --mutation antigravity_close_keeps_polling
+1 canary_antigravity_owner_is_conversation canary:8 --scenario antigravity_durable --mutation antigravity_owner_is_conversation
 1 canary_antigravity_abandon_keeps_fold canary:8 --scenario antigravity_durable --mutation antigravity_abandon_keeps_fold
 1 canary_antigravity_output_kept canary:8 --scenario antigravity_durable --mutation antigravity_output_kept
 1 canary_antigravity_log_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_log_rewritten
@@ -290,6 +295,7 @@ default_table='
 1 canary_antigravity_harness_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_harness_defaults_high
 1 canary_antigravity_gemini4_offers_none canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_offers_none
 1 canary_antigravity_gemini4_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_defaults_high
+1 canary_antigravity_ignore_workspace_override canary:8 --scenario antigravity_durable --mutation antigravity_ignore_workspace_override
 1 canary_antigravity_fact_sync_skipped canary:8 --scenario antigravity_durable --mutation antigravity_fact_sync_skipped
 1 canary_antigravity_steer_joins_responses canary:8 --scenario antigravity_durable --mutation antigravity_steer_joins_responses
 4 inbox_stress pass --scenario inbox_stress
@@ -491,6 +497,7 @@ default_table='
 4 formats pass --scenario formats
 1 formats_twice pass --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
+1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
@@ -583,6 +590,10 @@ default_table='
 1 canary_thread_scope_journal_loads_finished canary:16 --scenario thread_scope --mutation journal_loads_finished
 1 canary_thread_scope_tail_unbounded canary:16 --scenario thread_scope --mutation tail_unbounded
 1 canary_thread_scope_warm_loads_history canary:16 --scenario thread_scope --mutation warm_loads_history
+1 canary_thread_scope_read_keeps_warm canary:16 --scenario thread_scope --mutation read_keeps_warm
+1 canary_thread_scope_agent_reopen_reads_history canary:16 --scenario thread_scope --mutation agent_reopen_reads_history
+1 canary_thread_scope_cell_reopen_reads_history canary:16 --scenario thread_scope --mutation cell_reopen_reads_history
+1 canary_thread_scope_first_turn_restores_history canary:16 --scenario thread_scope --mutation first_turn_restores_history
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
 4 flips pass:1024 --scenario flips

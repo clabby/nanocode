@@ -11,6 +11,7 @@ mod commands;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
+mod opencode_console;
 mod opencode_go;
 mod defaults;
 mod events;
@@ -365,6 +366,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
             Some(Command::Setup(args)) => setup::setup(args).await,
+            Some(Command::Login(args)) if args.opencode => opencode_login().await,
             Some(Command::Login(mut args)) => {
                 args.google = args.google.or(cli.session.google);
                 setup::login(args).await
@@ -402,6 +404,21 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn opencode_login() -> Result<()> {
+    let login = opencode_console::DeviceLogin::start().await?;
+    eprintln!(
+        "{}; check that it shows {}",
+        login::browse("OpenCode sign-in", login.url()),
+        login.user_code()
+    );
+    let path = login.complete().await?;
+    eprintln!(
+        "signed in to OpenCode; saved to {}; opencode-go/<model> now runs on your OpenCode Go subscription ('nanocode models' lists them)",
+        path.display()
+    );
+    Ok(())
 }
 
 async fn on_worker(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {

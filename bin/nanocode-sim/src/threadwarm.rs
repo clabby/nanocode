@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    future::Future,
     ops::Range,
     sync::{
         Arc,
@@ -31,6 +32,8 @@ use crate::{
     threadscope::{World, driven, flag, raw},
 };
 
+mod cells;
+
 const THREAD: &str = "warm";
 const STATE: &str = "agent";
 const SESSION: &str = "cells";
@@ -44,7 +47,10 @@ const RETAIN_FINISHED: usize = 16;
 const REPORT_SNAPSHOT_ROWS: u64 = 128;
 const REPORT_PAGE_MESSAGES: u64 = 32;
 const AGENT_ROUNDS: u64 = 2;
+const AGENT_TURNS: Range<u64> = 6..13;
 const AGENT_BLOB_BYTES: Range<usize> = 200..16_384;
+const COMPACT_TURNS: Range<u64> = 2..5;
+const REPORT_COMPACT_TURNS: u64 = 32;
 const WORDS: [&str; 8] = [
     "the", "agent", "reads", "a", "file", "and", "writes", "output",
 ];
@@ -220,6 +226,7 @@ struct Shape {
     turns: u64,
     snapshot_rows: u64,
     page: u64,
+    compact: u64,
 }
 
 struct Host {
@@ -323,7 +330,7 @@ async fn opened(host: &Host, shape: Shape) -> Result<Arc<OneLog>, String> {
         .map_err(|error| format!("the log does not open: {error}"))
 }
 
-async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
+async fn queued(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
     let request = format!("turn-{at}");
     let submission = Submission {
         request_id: request.clone(),
@@ -332,9 +339,13 @@ async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, Strin
         metadata: raw(&json!({ "seq": at })),
     };
     match log.submit(&submission).await {
-        Ok(Submitted::Accepted { .. }) => {}
-        answer => return Err(format!("turn {at} submits as {answer:?}")),
+        Ok(Submitted::Accepted { .. }) => Ok(request),
+        answer => Err(format!("turn {at} submits as {answer:?}")),
     }
+}
+
+async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
+    let request = queued(log, rng, at).await?;
     match log.start(&request).await {
         Ok(Some(_)) => Ok(request),
         answer => Err(format!("turn {at} starts as {answer:?}")),
@@ -411,6 +422,10 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<(), String>
 pub struct Reopen {
     pub open: Cost,
     pub restore: Cost,
+    pub read_all: u64,
+    pub first: Cost,
+    pub heap: u64,
+    pub receipts: u64,
 }
 
 async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, String> {
@@ -443,7 +458,23 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
-    Ok(Reopen { open, restore })
+    let every: Vec<String> = (0..shape.turns).map(|at| key(1, at)).collect();
+    let read = store
+        .read_records(STATE, &every)
+        .await
+        .map_err(|error| format!("the reopened state reads every message: {error}"))?;
+    if let Some(at) = read.iter().position(Option::is_none) {
+        return Err(format!("the reopened state lost message {}", every[at]));
+    }
+    let read_all = log.read(Fold::resident_bytes).await as u64;
+    Ok(Reopen {
+        open,
+        restore,
+        read_all,
+        first: Cost::default(),
+        heap: 0,
+        receipts: 0,
+    })
 }
 
 async fn row_bytes_max(host: &Host) -> Result<u64, String> {
@@ -466,7 +497,7 @@ async fn measured(rng: &mut Rng, shape: Shape) -> Result<(Reopen, u64), String> 
     Ok((reopen, row_bytes_max(&host).await?))
 }
 
-fn bounded(world: &World, shape: Shape, short: Reopen, long: (Reopen, u64)) {
+fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen, u64)) {
     let (long, row_bytes_max) = long;
     let slack_rows = shape.snapshot_rows + shape.page + 2;
     let reads = |reopen: Reopen| {
@@ -488,6 +519,13 @@ fn bounded(world: &World, shape: Shape, short: Reopen, long: (Reopen, u64)) {
             "reads {long_bytes} bytes, past the {short_bytes} bytes after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
             shape.turns
         ))
+    } else if long.read_all > short.read_all + slack_rows * row_bytes_max {
+        Some(format!(
+            "holds {} resident bytes after reading every message, past the {} after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
+            long.read_all, short.read_all, shape.turns
+        ))
+    } else if let Some(wrong) = first_bounded(shape, short, long, slack_rows * row_bytes_max) {
+        Some(wrong)
     } else if resident(long) > resident(short) + slack_rows * row_bytes_max {
         Some(format!(
             "holds {} resident bytes, past the {} after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
@@ -502,7 +540,7 @@ fn bounded(world: &World, shape: Shape, short: Reopen, long: (Reopen, u64)) {
         flag(
             &world.wrong,
             format!(
-                "warm: a reopen after {} turns (snapshot every {} rows, pages of {}) {wrong}",
+                "warm: {what} after {} turns (snapshot every {} rows, pages of {}) {wrong}",
                 shape.turns * LONGER,
                 shape.snapshot_rows,
                 shape.page
@@ -511,11 +549,28 @@ fn bounded(world: &World, shape: Shape, short: Reopen, long: (Reopen, u64)) {
     }
 }
 
+fn first_bounded(shape: Shape, short: Reopen, long: Reopen, slack_bytes: u64) -> Option<String> {
+    let receipts = short.receipts.max(long.receipts);
+    if receipts > 0 {
+        Some(format!(
+            "loads {receipts} sealed receipt pages in its first turn, which needs none"
+        ))
+    } else if long.first.resident > short.first.resident + slack_bytes {
+        Some(format!(
+            "holds {} resident bytes after its first turn, past the {} after {} turns plus {slack_bytes}",
+            long.first.resident, short.first.resident, shape.turns
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn run(rng: &mut Rng, world: &World) {
     let shape = Shape {
         turns: rng.range(TURNS.start, TURNS.end),
         snapshot_rows: rng.range(SNAPSHOT_ROWS.start, SNAPSHOT_ROWS.end),
         page: rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end),
+        compact: rng.range(COMPACT_TURNS.start, COMPACT_TURNS.end),
     };
     let longer = Shape {
         turns: shape.turns * LONGER,
@@ -526,11 +581,73 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     let mut writes = Rng::derive(rng.below(u64::MAX), "warm-long");
     let long = driven(world, "a long log", measured(&mut writes, longer));
     match (short, long) {
-        (Some(Ok((short, _))), Some(Ok(long))) => bounded(world, shape, short, long),
+        (Some(Ok((short, _))), Some(Ok(long))) => bounded(world, "a reopen", shape, short, long),
         (Some(Err(error)), _) | (_, Some(Err(error))) => {
             flag(&world.wrong, format!("warm: {error}"));
         }
         _ => {}
+    }
+    if world.wrong.read(Option::is_none) {
+        agent_bounded(rng, world, shape);
+    }
+    if world.wrong.read(Option::is_none) {
+        cells_bounded(rng, world, shape);
+    }
+}
+
+fn compacted_turns(rng: &mut Rng, shape: Shape) -> Shape {
+    let turns = rng.range(AGENT_TURNS.start, AGENT_TURNS.end);
+    Shape {
+        turns: turns - turns % shape.compact,
+        ..shape
+    }
+}
+
+fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
+    let shape = compacted_turns(rng, shape);
+    let longer = Shape {
+        turns: shape.turns * LONGER,
+        ..shape
+    };
+    let seed = rng.below(u64::MAX);
+    let short = executed(seed, world.clock(), cells::reopen(seed, shape));
+    let long = executed(seed, world.clock(), cells::reopen(seed, longer));
+    match (short, long) {
+        (Ok((short, _)), Ok(long)) => bounded(world, "a cell session reopen", shape, short, long),
+        (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
+    }
+}
+
+fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {
+    let shape = compacted_turns(rng, shape);
+    let longer = Shape {
+        turns: shape.turns * LONGER,
+        ..shape
+    };
+    let seed = rng.below(u64::MAX);
+    let short = executed(seed, world.clock(), agent_reopen(seed, shape));
+    let long = executed(seed, world.clock(), agent_reopen(seed, longer));
+    match (short, long) {
+        (Ok((short, _)), Ok(long)) => bounded(world, "an agent session reopen", shape, short, long),
+        (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
+    }
+}
+
+fn executed<T>(
+    seed: u64,
+    clock: &Arc<Clock>,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let done = RefCell::new(None);
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "warm-report"));
+    let task: Task<'_> = Box::pin(async {
+        done.replace(Some(work.await));
+    });
+    match executor.run(vec![task], None) {
+        Ended::Finished => done
+            .into_inner()
+            .unwrap_or_else(|| Err("the reopen answered nothing".to_owned())),
+        ended => Err(format!("the reopen ended {ended:?}")),
     }
 }
 
@@ -553,16 +670,19 @@ async fn agent_turn(agent: &Agent, model: &Model, rng: &mut Rng, at: u64) -> Res
     finished(&agent.log, &*agent.sink, rng, &request, at).await
 }
 
-async fn agent_reopen(seed: u64, shape: Shape) -> Result<Reopen, String> {
+async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-agent");
-    let model = Arc::new(Model::sized(
-        &memory::BACKENDS[0],
-        AGENT_ROUNDS,
-        AGENT_BLOB_BYTES.start,
-        AGENT_BLOB_BYTES.end,
-        seed,
-    ));
+    let model = Arc::new(
+        Model::sized(
+            &memory::BACKENDS[0],
+            AGENT_ROUNDS,
+            AGENT_BLOB_BYTES.start,
+            AGENT_BLOB_BYTES.end,
+            seed,
+        )
+        .compacting(shape.compact),
+    );
     let log = opened(&host, shape).await?;
     let runtime = claude(&log, &model)?;
     let spawned = memory::claude_spawn(&runtime, true).await?;
@@ -598,51 +718,88 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<Reopen, String> {
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
-    memory::close(Some(reopened)).await;
-    drop(runtime.shutdown().await);
-    Ok(Reopen { open, restore })
+    let agent = Agent {
+        sink: log.sink(),
+        log,
+        runtime,
+        agent: Some(reopened),
+    };
+    let before = host.meter.cost();
+    let live = memory::Heap::reset_peak();
+    let pages = nanocode_durability::sim::hydrated_receipt_pages();
+    agent_turn(&agent, &model, &mut rng, shape.turns).await?;
+    let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
+    let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
+    let first = host
+        .meter
+        .cost()
+        .since(before, agent.log.read(Fold::resident_bytes).await);
+    memory::close(agent.agent).await;
+    drop(agent.runtime.shutdown().await);
+    let reopen = Reopen {
+        open,
+        restore,
+        read_all: restore.resident,
+        first,
+        heap,
+        receipts,
+    };
+    Ok((reopen, row_bytes_max(&host).await?))
 }
 
-async fn stored_reopen(seed: u64, shape: Shape) -> Result<Reopen, String> {
+async fn stored_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-stored");
     written(&host, &mut rng, shape).await?;
-    reopened(&host, shape, true).await
+    let reopen = reopened(&host, shape, true).await?;
+    Ok((reopen, row_bytes_max(&host).await?))
 }
 
-fn report(seed: u64, agent: bool, turns: u64) -> Result<Reopen, String> {
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Stored,
+    Agent,
+    Cells,
+}
+
+fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
     let shape = Shape {
         turns,
         snapshot_rows: REPORT_SNAPSHOT_ROWS,
         page: REPORT_PAGE_MESSAGES,
+        compact: REPORT_COMPACT_TURNS,
     };
     let clock = Clock::new();
     crate::host::entered(seed, &clock, || {
-        let done = RefCell::new(None);
-        let mut executor = Executor::new(Arc::clone(&clock), Rng::derive(seed, "warm-report"));
-        let task: Task<'_> = Box::pin(async {
-            let reopen = if agent {
-                agent_reopen(seed, shape).await
-            } else {
-                stored_reopen(seed, shape).await
-            };
-            done.replace(Some(reopen));
-        });
-        match executor.run(vec![task], None) {
-            Ended::Finished => done
-                .into_inner()
-                .unwrap_or_else(|| Err("the reopen answered nothing".to_owned())),
-            ended => Err(format!("the reopen ended {ended:?}")),
-        }
+        let measured = match mode {
+            Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape)),
+            Mode::Stored => executed(seed, &clock, stored_reopen(seed, shape)),
+            Mode::Cells => executed(seed, &clock, cells::reopen(seed, shape)),
+        };
+        measured.map(|(reopen, _)| reopen)
     })
 }
 
 pub fn main(args: &[String]) -> std::process::ExitCode {
-    let agent = args.iter().any(|arg| arg == "--agent");
+    let mode = if args.iter().any(|arg| arg == "--agent") {
+        Mode::Agent
+    } else if args.iter().any(|arg| arg == "--cells") {
+        Mode::Cells
+    } else {
+        Mode::Stored
+    };
+    memory::Heap::start();
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
-        match report(1, agent, turns) {
-            Ok(Reopen { open, restore }) => println!(
-                "WARM turns={turns} agent={agent} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={}",
+        match report(1, mode, turns) {
+            Ok(Reopen {
+                open,
+                restore,
+                first,
+                heap,
+                receipts,
+                ..
+            }) => println!(
+                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts}",
                 open.calls,
                 open.rows,
                 open.bytes,
@@ -650,10 +807,14 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 restore.calls,
                 restore.rows,
                 restore.bytes,
-                restore.resident
+                restore.resident,
+                first.calls,
+                first.rows,
+                first.bytes,
+                first.resident
             ),
             Err(error) => {
-                println!("WARM turns={turns} agent={agent} failed: {error}");
+                println!("WARM turns={turns} mode={mode:?} failed: {error}");
                 return std::process::ExitCode::FAILURE;
             }
         }

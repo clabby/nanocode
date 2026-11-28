@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::{EncodedPayload, Result, SessionRecord, StateReader, StateStore, StoreRecord};
 use nanocode_durability_core::{DurableCheckpoint, FirstReceipt, JournalState};
@@ -116,6 +116,15 @@ impl DurableState {
         self.journal.receipts_exclude(operation_id)
     }
 
+    pub(crate) fn receipts_exclude_steer(&self, message_id: &str) -> bool {
+        self.journal.receipts_exclude_steer(message_id)
+    }
+
+    pub(crate) fn steer_receipts_complete(&self, message_id: &str) -> bool {
+        self.journal.receipts_exclude_steer(message_id)
+            && matches!(&self.session, Some(session) if !session.history_pruned)
+    }
+
     pub(crate) async fn first_input(
         &self,
         store: &mut dyn StateStore,
@@ -136,6 +145,30 @@ impl DurableState {
         }
     }
 
+    pub(crate) async fn sealed_since(
+        &self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        operation_id: &str,
+    ) -> Result<BTreeMap<String, OperationState>> {
+        let mut sealed = BTreeMap::new();
+        if self.operation(operation_id).is_some() || self.receipts_exclude(operation_id) {
+            return Ok(sealed);
+        }
+        let mut pages = self.journal.receipt_pages_oldest_first();
+        while let Some(page) = pages.pop() {
+            let loaded = page.load(store, state_id).await?;
+            let (operations, children) = JournalState::receipt_page(&loaded)?;
+            pages.extend(children);
+            let found = operations.contains_key(operation_id);
+            sealed.extend(operations);
+            if found {
+                break;
+            }
+        }
+        Ok(sealed)
+    }
+
     pub(crate) async fn hydrate(
         &mut self,
         store: &mut dyn StateStore,
@@ -149,6 +182,7 @@ impl DurableState {
             Vec::new()
         };
         while !pages.is_empty() {
+            crate::sim::hydrated(pages.len());
             let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
             pages = self.journal.absorb_receipt_pages(loaded)?;
         }

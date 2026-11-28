@@ -32,6 +32,7 @@ pub enum Command {
 pub struct LoginArgs {
     pub google: GoogleArgs,
     pub no_browser: bool,
+    pub opencode: bool,
 }
 
 impl LoginArgs {
@@ -39,7 +40,7 @@ impl LoginArgs {
         let (name, matches) = matches.subcommand().expect("login requires a subcommand");
         let mut google = GoogleArgs::from_matches(matches);
         match name {
-            "google" => {}
+            "google" | "opencode" => {}
             "antigravity" => google.auth = Some(GoogleAuthArg::Antigravity),
             "google-ai-plan" => google.auth = Some(GoogleAuthArg::GoogleAiPlan),
             "vertex" => google.auth = Some(GoogleAuthArg::Vertex),
@@ -47,7 +48,8 @@ impl LoginArgs {
         }
         Self {
             google,
-            no_browser: matches.flag("no_browser"),
+            no_browser: name != "opencode" && matches.flag("no_browser"),
+            opencode: name == "opencode",
         }
     }
 }
@@ -766,6 +768,9 @@ const LOGIN: arguments::Command = arguments::Command::new("login")
         arguments::Command::new("vertex")
             .about("Set up Google Cloud Application Default Credentials and a Vertex AI project")
             .groups(&[GOOGLE]),
+        arguments::Command::new("opencode")
+            .aliases(&[Alias::visible("opencode-go")])
+            .about("Sign in to OpenCode in the browser; opencode-go/<model> then runs on your OpenCode Go subscription"),
     ]);
 
 const SETUP: arguments::Command = arguments::Command::new("setup")

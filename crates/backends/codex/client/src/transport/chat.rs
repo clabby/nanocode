@@ -327,7 +327,16 @@ impl ChatGateway {
             .map_err(map_http_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(provider_rejected(status.as_u16(), response.headers()));
+            let headers = response.headers().clone();
+            let said = match status.is_client_error() {
+                true => stall(self.stall_timeout, response.json::<Value>())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|body| body["error"]["message"].as_str().map(str::to_owned)),
+                false => None,
+            };
+            return Err(provider_rejected(status.as_u16(), &headers, said.as_deref()));
         }
         if compact {
             let completion: Value = stall(self.stall_timeout, response.json())
@@ -475,14 +484,21 @@ async fn stall<T>(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn provider_rejected(status: u16, headers: &nanocode_http::types::HeaderMap) -> ResponsesError {
+fn provider_rejected(
+    status: u16,
+    headers: &nanocode_http::types::HeaderMap,
+    said: Option<&str>,
+) -> ResponsesError {
     let (code, message) = if (300..400).contains(&status) {
         (
             "provider_redirect",
             "the gateway answered with a redirect, which is refused",
         )
     } else {
-        ("provider_rejected", "the gateway rejected the request")
+        (
+            "provider_rejected",
+            said.unwrap_or("the gateway rejected the request"),
+        )
     };
     ResponsesError::HttpRejected {
         status,
