@@ -1230,6 +1230,7 @@ dependencies = [
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-hands",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-live",
