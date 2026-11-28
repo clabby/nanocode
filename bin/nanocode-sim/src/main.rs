@@ -82,6 +82,8 @@ mod scans;
 mod scope;
 mod scripted;
 mod secrets;
+#[cfg(unix)]
+mod shellstop;
 mod server;
 mod simulate;
 mod slog;
@@ -2319,6 +2321,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args.windows(2).any(|pair| pair == ["--scenario", "shell_stop"]) {
+        return shellstop::run(&args);
+    }
     if args == ["--tidy"] {
         return tidy();
     }
