@@ -37,12 +37,17 @@ async fn start(sessions: &ShellSessions, workdir: &Path, script: &str) -> io::Re
     })
 }
 
-async fn stop(sessions: &ShellSessions, id: i64, caller: &str, _legacy: bool) -> bool {
-    sessions.terminate(id, Some(caller.to_owned())).await;
-    true
+async fn stop(sessions: &ShellSessions, id: i64, caller: &str, legacy: bool) -> bool {
+    let caller = Some(caller.to_owned());
+    if legacy {
+        sessions.terminate(id, caller).await;
+        true
+    } else {
+        sessions.terminate_with_outcome(id, caller).await
+    }
 }
 
-async fn check(legacy: bool) -> io::Result<()> {
+async fn check(legacy: bool) -> io::Result<bool> {
     let gate = TemporaryFile::new()?.into_temporary_path();
     std::fs::remove_file(gate.path())?;
     let workdir = std::env::temp_dir();
@@ -55,13 +60,13 @@ async fn check(legacy: bool) -> io::Result<()> {
     let ended = start(
         &sessions,
         &workdir,
-        "while [[ ! -e \"$SHELL_STOP_GATE\" ]]; do /bin/sleep .01; done",
+        "while [[ ! -e \"$SHELL_STOP_GATE\" ]]; do /bin/sleep .01; done; exit 137",
     )
     .await?;
     std::fs::write(gate.path(), [])?;
     sessions.quiet().await;
     if stop(&sessions, ended, OWNER, legacy).await {
-        return Err(io::Error::other("credited a command that exited naturally"));
+        return Ok(false);
     }
 
     let live = start(&sessions, &workdir, "exec /bin/sleep 60").await?;
@@ -78,7 +83,7 @@ async fn check(legacy: bool) -> io::Result<()> {
             "expected exactly one stop of the live session",
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -96,9 +101,22 @@ pub fn run(args: &[String]) -> ExitCode {
             .map_err(io::Error::other)?
     })();
     match result {
-        Ok(()) => {
+        Ok(true) if !legacy => {
             let _ = writeln!(io::stdout(), "RESULT scenario=shell_stop passed=1 failed=0");
             ExitCode::SUCCESS
+        }
+        Ok(false) if legacy => {
+            let _ = writeln!(io::stdout(), "MUTATION credit_attempt caught by 1 seeds");
+            ExitCode::SUCCESS
+        }
+        Ok(correct) => {
+            let error = if correct {
+                "the canary did not credit a stop attempt"
+            } else {
+                "credited a command that exited naturally"
+            };
+            let _ = writeln!(io::stderr(), "FAIL shell_stop: {error}");
+            ExitCode::FAILURE
         }
         Err(error) => {
             let _ = writeln!(io::stderr(), "FAIL shell_stop: {error}");
