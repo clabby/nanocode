@@ -1,18 +1,19 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     ops::Range,
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
 };
 
 use nanocode::{
     backend::Prompt,
+    claude::sim::Mutation as ClaudeMutation,
     durability::facts::{Decision, EffectResult, Fact, Intent, IntentTarget, Marker, TurnStatus},
     session_host::{LogEntry, Submission, Submitted, TurnState},
     turnlog::{
@@ -22,19 +23,19 @@ use nanocode::{
     },
 };
 use nanocode_durability_core::{
-    DurableFold, FactLogs, FoldError, Input, InputKind, OwnedFact, Seen, StoreError, StoreFuture,
-    VALUE_INLINE_BYTES, commit_fact, fold_facts,
+    BlobRef, Digest, DurableFold, FactLogs, FoldError, Input, InputKind, OwnedFact, Seen,
+    StoreError, StoreFuture, VALUE_INLINE_BYTES, commit_fact, fold_facts,
 };
 use nanocode_scope::{
-    Checkpoints, ClaimHook, Committed, Manifest, MemoryCheckpoints, Part, PartedLeases, Policy, Resident,
-    Route, ScopeError, Wiring,
+    Checkpoints, ClaimHook, Committed, Manifest, MemoryCheckpoints, Part, PartedLeases, Policy,
+    Resident, Route, ScopeError, Wiring,
     sim::{self as scope_sim, Mutation as ScopeMutation},
 };
 use nanocode_sync::{Atom, block_on};
 use nanocode_turnlog::{
-    Fold, Hold, LogHost, Phase, Record, SCAN_END, Status, Wake,
-    sim::Mutation as TurnLogMutation,
+    CachedAt, FOLD_SNAPSHOT_KEY, Fold, Hold, LogHost, Phase, Record, SCAN_END, Status, Wake,
     parted::{ModelParts, PartStore, PartedLog},
+    sim::Mutation as TurnLogMutation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json, value::RawValue};
@@ -82,33 +83,91 @@ const RESUBMIT_PPM: u64 = 80_000;
 const COMPAT_RECENT_ROWS: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThreadScopeMutation(Mutation, ScopeMutation, TurnLogMutation);
+pub struct ThreadScopeMutation(Mutation, ScopeMutation, TurnLogMutation, ClaudeMutation);
 
-const SCOPE_MUTATIONS: [ScopeMutation; 2] = [
+const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::ListingSkipsDropped,
     ScopeMutation::AdoptionSkipsCheckpoint,
+    ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 1] = [(
-    "snapshot_resets_recovery",
-    TurnLogMutation::SnapshotResetsRecovery,
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 3] = [
+    (
+        "snapshot_resets_recovery",
+        TurnLogMutation::SnapshotResetsRecovery,
+    ),
+    ("warm_loads_history", TurnLogMutation::WarmLoadsHistory),
+    ("read_keeps_warm", TurnLogMutation::ReadKeepsWarm),
+];
+
+const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 1] = [(
+    "agent_reopen_reads_history",
+    ClaudeMutation::AgentReopenReadsHistory,
 )];
 
 impl ThreadScopeMutation {
-    pub const NONE: Self = Self(Mutation::None, ScopeMutation::None, TurnLogMutation::None);
+    pub const NONE: Self = Self(
+        Mutation::None,
+        ScopeMutation::None,
+        TurnLogMutation::None,
+        ClaudeMutation::None,
+    );
 
     pub fn parse(name: &str) -> Option<Self> {
-        if let Some(mutation) = SCOPE_MUTATIONS.into_iter().find(|scope| scope.name() == name) {
-            return Some(Self(Mutation::None, mutation, TurnLogMutation::None));
+        if let Some(mutation) = SCOPE_MUTATIONS
+            .into_iter()
+            .find(|scope| scope.name() == name)
+        {
+            return Some(Self(
+                Mutation::None,
+                mutation,
+                TurnLogMutation::None,
+                ClaudeMutation::None,
+            ));
         }
-        if let Some((_, mutation)) = TURN_LOG_MUTATIONS.into_iter().find(|(named, _)| *named == name) {
-            return Some(Self(Mutation::None, ScopeMutation::None, mutation));
+        if let Some((_, mutation)) = TURN_LOG_MUTATIONS
+            .into_iter()
+            .find(|(named, _)| *named == name)
+        {
+            return Some(Self(
+                Mutation::None,
+                ScopeMutation::None,
+                mutation,
+                ClaudeMutation::None,
+            ));
         }
-        Mutation::parse(name).map(|mutation| Self(mutation, ScopeMutation::None, TurnLogMutation::None))
+        if let Some((_, mutation)) = CLAUDE_MUTATIONS
+            .into_iter()
+            .find(|(named, _)| *named == name)
+        {
+            return Some(Self(
+                Mutation::None,
+                ScopeMutation::None,
+                TurnLogMutation::None,
+                mutation,
+            ));
+        }
+        Mutation::parse(name).map(|mutation| {
+            Self(
+                mutation,
+                ScopeMutation::None,
+                TurnLogMutation::None,
+                ClaudeMutation::None,
+            )
+        })
     }
 
     pub fn name(self) -> &'static str {
-        if let Some((name, _)) = TURN_LOG_MUTATIONS.into_iter().find(|(_, mutation)| *mutation == self.2) {
+        if let Some((name, _)) = TURN_LOG_MUTATIONS
+            .into_iter()
+            .find(|(_, mutation)| *mutation == self.2)
+        {
+            return name;
+        }
+        if let Some((name, _)) = CLAUDE_MUTATIONS
+            .into_iter()
+            .find(|(_, mutation)| *mutation == self.3)
+        {
             return name;
         }
         match self.1 {
@@ -123,6 +182,7 @@ impl ThreadScopeMutation {
             .map(|mutation| mutation.name())
             .chain(SCOPE_MUTATIONS.iter().map(|mutation| mutation.name()))
             .chain(TURN_LOG_MUTATIONS.iter().map(|(name, _)| *name))
+            .chain(CLAUDE_MUTATIONS.iter().map(|(name, _)| *name))
             .collect::<Vec<_>>()
             .join("|")
     }
@@ -189,9 +249,13 @@ pub struct ThreadScopeStats {
     pub session_bytes_max: u64,
     pub session_checks: u64,
     pub session_blobs_checked: u64,
+    pub session_stored_bytes_max: u64,
     pub session_caches: u64,
     pub session_rows_bytes: u64,
     pub adoption_bytes: u64,
+    pub adopted_bounded: u64,
+    pub adopted_parts_max: u64,
+    pub adopted_bytes_max: u64,
     pub stamps_settled: u64,
     pub stamps_uncertain: u64,
     pub stamps_dropped: u64,
@@ -259,9 +323,15 @@ impl ThreadScopeStats {
         self.session_bytes_max = self.session_bytes_max.max(other.session_bytes_max);
         self.session_checks += other.session_checks;
         self.session_blobs_checked += other.session_blobs_checked;
+        self.session_stored_bytes_max = self
+            .session_stored_bytes_max
+            .max(other.session_stored_bytes_max);
         self.session_caches += other.session_caches;
         self.session_rows_bytes += other.session_rows_bytes;
         self.adoption_bytes += other.adoption_bytes;
+        self.adopted_bounded += other.adopted_bounded;
+        self.adopted_parts_max = self.adopted_parts_max.max(other.adopted_parts_max);
+        self.adopted_bytes_max = self.adopted_bytes_max.max(other.adopted_bytes_max);
         self.stamps_settled += other.stamps_settled;
         self.stamps_uncertain += other.stamps_uncertain;
         self.stamps_dropped += other.stamps_dropped;
@@ -337,6 +407,10 @@ pub(crate) struct World {
 }
 
 impl World {
+    pub(crate) const fn clock(&self) -> &Arc<Clock> {
+        &self.time
+    }
+
     pub(crate) fn node(&self, name: &str) -> Node {
         self.node_wrapped(name, |log| (log, None))
     }
@@ -372,12 +446,22 @@ impl World {
         }
     }
 
-    pub(crate) fn foreign(&self, thread: &str, seq: u64, records: &[Record]) -> Result<(), StoreError> {
+    pub(crate) fn foreign(
+        &self,
+        thread: &str,
+        seq: u64,
+        records: &[Record],
+    ) -> Result<(), StoreError> {
         let row = nanocode_turnlog::encode(records)?;
         block_on(self.reader.append(thread, &[(seq, row)]))
     }
 
-    pub(crate) fn foreign_row(&self, thread: &str, seq: u64, row: String) -> Result<(), StoreError> {
+    pub(crate) fn foreign_row(
+        &self,
+        thread: &str,
+        seq: u64,
+        row: String,
+    ) -> Result<(), StoreError> {
         block_on(self.reader.append(thread, &[(seq, row)]))
     }
 
@@ -400,7 +484,12 @@ impl World {
     }
 
     pub(crate) fn expire(&self) {
-        self.db.fetch_add(TTL_MS + GRACE_MS + MARGIN_MS, Ordering::Relaxed);
+        self.db
+            .fetch_add(TTL_MS + GRACE_MS + MARGIN_MS, Ordering::Relaxed);
+    }
+
+    pub(crate) fn checkpoint_stats(&self) -> nanocode_scope::MemoryStats {
+        self.witness.stats()
     }
 
     pub(crate) fn checkpointed(&self, thread: &str) -> bool {
@@ -443,12 +532,29 @@ pub(crate) fn publish(world: &World, nodes: &[Node]) {
     );
 }
 
+struct Woken(AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 fn drive<T>(time: &Arc<Clock>, future: impl Future<Output = T>) -> Option<T> {
     let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut context = Context::from_waker(&waker);
     loop {
         if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return Some(value);
+        }
+        if woken.0.swap(false, Ordering::SeqCst) {
+            continue;
         }
         if !time.advance_to_next() {
             return None;
@@ -465,6 +571,37 @@ pub(crate) fn driven<T>(world: &World, what: &str, future: impl Future<Output = 
         );
     }
     driven
+}
+
+pub(crate) fn reach(
+    world: &World,
+    node: &Node,
+    thread: &str,
+) -> Option<Result<ThreadLog, ScopeError>> {
+    let scopes = node.logs.scopes();
+    let before = scopes.stats().usage.adopt.calls;
+    let reached = driven(world, "a get", node.logs.get(thread))?;
+    let read = scopes.stats().usage.adopt.calls - before;
+    if read > 0 {
+        flag(
+            &world.wrong,
+            format!(
+                "I8: a get of {thread} on {} made {read} adoption reads; only a backfill adopts",
+                node.name
+            ),
+        );
+    }
+    if !matches!(reached, Err(ScopeError::Unadopted)) {
+        return Some(reached);
+    }
+    let backfilled = driven(world, "a backfill", scopes.backfill())?;
+    if let Some((scope, error)) = backfilled.failed.first() {
+        flag(
+            &world.wrong,
+            format!("the backfill of {scope} on {} failed: {error}", node.name),
+        );
+    }
+    driven(world, "a get after its backfill", node.logs.get(thread))
 }
 
 pub(crate) fn raw(value: &serde_json::Value) -> Box<RawValue> {
@@ -497,7 +634,11 @@ fn wake_command(rng: &mut Rng, state: &ThreadState) -> ThreadCommand {
     ThreadCommand::Write { records }
 }
 
-pub(crate) fn command(rng: &mut Rng, turns: &mut u64, state: Option<&ThreadState>) -> ThreadCommand {
+pub(crate) fn command(
+    rng: &mut Rng,
+    turns: &mut u64,
+    state: Option<&ThreadState>,
+) -> ThreadCommand {
     let at = rng.below(1_000_000);
     let pick = rng.below(100);
     match pick {
@@ -599,7 +740,9 @@ pub(crate) fn command(rng: &mut Rng, turns: &mut u64, state: Option<&ThreadState
 }
 
 fn scoped(rng: &mut Rng, turns: u64, state: Option<&ThreadState>) -> ThreadCommand {
-    let owner = rng.chance(500_000).then(|| format!("state{}", rng.below(2)));
+    let owner = rng
+        .chance(500_000)
+        .then(|| format!("state{}", rng.below(2)));
     let open = state.and_then(|state| {
         let intents: Vec<(String, Option<String>)> = state
             .intents()
@@ -668,7 +811,10 @@ fn job_landed(world: &World, thread: &str, note: u64, event: u64, fact: u64) -> 
         .events()
         .find(|held| held.seq == event)
         .and_then(|held| serde_json::from_str::<serde_json::Value>(held.event.get()).ok());
-    let fact = state.facts().find(|(seq, _)| *seq == fact).map(|(_, kept)| &kept.fact);
+    let fact = state
+        .facts()
+        .find(|(seq, _)| *seq == fact)
+        .map(|(_, kept)| &kept.fact);
     let host = matches!(
         fact,
         Some(Fact::Decision(Decision::Host { key, value }))
@@ -731,7 +877,10 @@ fn fact_log(
 ) {
     let routed = log.state().is_none();
     let facts = ThreadFacts::new(Arc::new(log));
-    let scoped = facts.scoped(&format!("state{}", rng.below(FACT_STATES)), rng.chance(500_000));
+    let scoped = facts.scoped(
+        &format!("state{}", rng.below(FACT_STATES)),
+        rng.chance(500_000),
+    );
     stats.fact_logs += 1;
     let first = driven(world, "a fact replay", fold_facts::<Tally>(&*scoped));
     let second = driven(world, "a fact replay", fold_facts::<Tally>(&*scoped));
@@ -792,7 +941,13 @@ fn answer(world: &World, thread: &str, seq: u64, body: &serde_json::Value) {
         .insert(seq, body.to_string());
 }
 
-fn staged(rng: &mut Rng, world: &World, log: &ThreadLog, thread: &str, stats: &mut ThreadScopeStats) -> bool {
+fn staged(
+    rng: &mut Rng,
+    world: &World,
+    log: &ThreadLog,
+    thread: &str,
+    stats: &mut ThreadScopeStats,
+) -> bool {
     let body = json!({ "type": "staged", "n": world.note() });
     let event = raw(&body);
     let at = rng.below(1_000_000);
@@ -857,7 +1012,7 @@ fn send(
 ) -> Option<usize> {
     let at = rng.pick(nodes.len());
     let thread = world.threads[rng.pick(world.threads.len())].clone();
-    let reached = driven(world, "a get", nodes[at].logs.get(&thread))?;
+    let reached = reach(world, &nodes[at], &thread)?;
     let Ok(log) = reached else {
         stats.refused += 1;
         return None;
@@ -908,15 +1063,17 @@ fn send(
 }
 
 fn admitted_in(rows: &[(u64, String)], id: &str) -> bool {
-    records(rows, 0, u64::MAX).iter().any(|record| match record {
-        Record::Admitted { turn, .. } => turn == id,
-        Record::Fact {
-            fact: Fact::Input(input),
-            state: None,
-            ..
-        } => input.turn == id && matches!(input.kind, InputKind::Prompt),
-        _ => false,
-    })
+    records(rows, 0, u64::MAX)
+        .iter()
+        .any(|record| match record {
+            Record::Admitted { turn, .. } => turn == id,
+            Record::Fact {
+                fact: Fact::Input(input),
+                state: None,
+                ..
+            } => input.turn == id && matches!(input.kind, InputKind::Prompt),
+            _ => false,
+        })
 }
 
 fn resubmit(
@@ -942,9 +1099,7 @@ fn resubmit(
     match driven(world, "a resubmit", log.submit(&submission)) {
         Some(Ok(Submitted::Accepted { .. })) if admitted => flag(
             &world.wrong,
-            format!(
-                "{thread} admitted {request_id} again, which its committed rows already admit"
-            ),
+            format!("{thread} admitted {request_id} again, which its committed rows already admit"),
         ),
         Some(Ok(_)) => {
             stats.committed += 1;
@@ -975,7 +1130,11 @@ fn finished_turn(record: &Record) -> Option<&str> {
 
 fn moved(world: &World, thread: &str, manifest: &Manifest, state: &ThreadState, from: u64) -> bool {
     let mut ends: BTreeMap<String, u64> = BTreeMap::new();
-    for (seq, body) in world.rows(thread).iter().filter(|(seq, _)| *seq < manifest.seq) {
+    for (seq, body) in world
+        .rows(thread)
+        .iter()
+        .filter(|(seq, _)| *seq < manifest.seq)
+    {
         for record in scope_records(body) {
             if let Some(turn) = finished_turn(&record) {
                 ends.insert(turn.to_owned(), *seq);
@@ -1053,6 +1212,70 @@ fn decoded(world: &World, manifest: &Manifest) -> Result<ThreadState, String> {
     world.fold.decode(parts).map_err(|error| error.to_string())
 }
 
+fn cached_blobs(state: &ThreadState) -> BTreeSet<Digest> {
+    state
+        .hosts()
+        .filter(|(key, _)| {
+            key.strip_prefix(FOLD_SNAPSHOT_KEY)
+                .is_some_and(|rest| rest.starts_with('\n'))
+        })
+        .filter_map(|(_, value)| serde_json::from_str::<CachedAt>(value.get()).ok())
+        .map(|at| at.blob)
+        .collect()
+}
+
+fn left(
+    world: &World,
+    thread: &str,
+    manifest: &Manifest,
+    state: &ThreadState,
+    stats: &mut ThreadScopeStats,
+) -> bool {
+    let finished: Vec<&str> = state
+        .turns()
+        .filter(|turn| matches!(turn.phase, Phase::Finished { .. }))
+        .map(|turn| turn.id.as_str())
+        .collect();
+    if !finished.is_empty() {
+        flag(
+            &world.wrong,
+            format!(
+                "the adopted checkpoint of {thread} at row {} holds finished turns {finished:?}, which belong to its old log",
+                manifest.seq
+            ),
+        );
+        return false;
+    }
+    let cached = cached_blobs(state);
+    let held: Vec<u32> = (0_u32..)
+        .map_while(|index| {
+            state
+                .blob_digest(BlobRef::from_index(index))
+                .map(|digest| (index, digest))
+        })
+        .filter(|(_, digest)| !cached.contains(*digest) && state.blob_body(digest).is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if !held.is_empty() {
+        flag(
+            &world.wrong,
+            format!(
+                "the adopted checkpoint of {thread} at row {} holds the bodies of blobs {held:?}, which no cached fold names",
+                manifest.seq
+            ),
+        );
+        return false;
+    }
+    let digests: Vec<String> = manifest.parts.iter().map(|(_, at)| at.clone()).collect();
+    let bytes: u64 = block_on(world.witness.parts(&digests))
+        .map(|found| found.iter().map(|(_, body)| body.len() as u64).sum())
+        .unwrap_or(0);
+    stats.adopted_bounded += 1;
+    stats.adopted_parts_max = stats.adopted_parts_max.max(manifest.parts.len() as u64);
+    stats.adopted_bytes_max = stats.adopted_bytes_max.max(bytes);
+    true
+}
+
 fn adopted(world: &World, thread: &str, stats: &mut ThreadScopeStats) {
     let Some((legacy, theirs)) = world.legacy.get(thread) else {
         return;
@@ -1080,10 +1303,16 @@ fn adopted(world: &World, thread: &str, stats: &mut ThreadScopeStats) {
     let state = match decoded(world, &first) {
         Ok(state) => state,
         Err(error) => {
-            flag(&world.wrong, format!("the adopted checkpoint of {thread} does not decode: {error}"));
+            flag(
+                &world.wrong,
+                format!("the adopted checkpoint of {thread} does not decode: {error}"),
+            );
             return;
         }
     };
+    if !left(world, thread, &first, &state, stats) {
+        return;
+    }
     let paging = thread_history::Paging::new(None, usize::MAX, None);
     let events = driven(
         world,
@@ -1095,16 +1324,26 @@ fn adopted(world: &World, thread: &str, stats: &mut ThreadScopeStats) {
         "an adopted fact read",
         thread_history::facts(&world.host, thread, &state, 0, None),
     );
-    let (Some(Ok(events)), Some(Ok(facts))) = (events, facts) else {
-        flag(&world.wrong, format!("the adopted history of {thread} does not read back"));
+    let turns = driven(
+        world,
+        "an adopted turn probe",
+        threadlegacy::turns(&world.host, thread, &state, legacy),
+    );
+    let (Some(Ok(events)), Some(Ok(facts)), Some(Ok(turns))) = (events, facts, turns) else {
+        flag(
+            &world.wrong,
+            format!("the adopted history of {thread} does not read back"),
+        );
         return;
     };
     stats.adopted_checks += 1;
-    let ours = threadlegacy::ours(&state, legacy, &events.events, &facts);
+    let ours = threadlegacy::ours(&state, legacy, turns, &events.events, &facts);
     if let Some(difference) = threadlegacy::differs(theirs, &ours) {
         flag(
             &world.wrong,
-            format!("the adopted state of {thread} differs from its turn log's own view: {difference}"),
+            format!(
+                "the adopted state of {thread} differs from its turn log's own view: {difference}"
+            ),
         );
         return;
     }
@@ -1115,7 +1354,7 @@ fn adopted(world: &World, thread: &str, stats: &mut ThreadScopeStats) {
 }
 
 fn sessions(world: &World, thread: &str, log: &ThreadLog, stats: &mut ThreadScopeStats) -> bool {
-    if !session_base(world, thread) {
+    if !session_base(world, thread, stats) {
         return false;
     }
     let Some(state) = log.state() else {
@@ -1124,15 +1363,22 @@ fn sessions(world: &World, thread: &str, log: &ThreadLog, stats: &mut ThreadScop
     held(world, thread, &state, stats)
 }
 
-fn session_base(world: &World, thread: &str) -> bool {
-    let Some(next) = world.sessions.borrow().get(thread).map(|sessions| sessions.next) else {
+fn session_base(world: &World, thread: &str, stats: &mut ThreadScopeStats) -> bool {
+    let Some(next) = world
+        .sessions
+        .borrow()
+        .get(thread)
+        .map(|sessions| sessions.next)
+    else {
         return false;
     };
     if !world.bases.borrow().contains_key(thread) {
         let Some(first) = world.witness.manifests(thread).first().cloned() else {
             flag(
                 &world.wrong,
-                format!("{thread} was claimed over its old writer's sessions with no checkpoint after them"),
+                format!(
+                    "{thread} was claimed over its old writer's sessions with no checkpoint after them"
+                ),
             );
             return false;
         };
@@ -1148,13 +1394,19 @@ fn session_base(world: &World, thread: &str) -> bool {
         }
         match decoded(world, &first) {
             Ok(state) => {
+                if !left(world, thread, &first, &state, stats) {
+                    return false;
+                }
                 world
                     .bases
                     .borrow_mut()
                     .insert(thread.to_owned(), (first.seq, state));
             }
             Err(error) => {
-                flag(&world.wrong, format!("the adopted checkpoint of {thread} does not decode: {error}"));
+                flag(
+                    &world.wrong,
+                    format!("the adopted checkpoint of {thread} does not decode: {error}"),
+                );
                 return false;
             }
         }
@@ -1167,9 +1419,13 @@ fn held(world: &World, thread: &str, state: &ThreadState, stats: &mut ThreadScop
     let Some(sessions) = sessions.get(thread) else {
         return false;
     };
-    match threadsessions::held(state, thread, sessions) {
-        Ok(checked) => {
-            stats.session_blobs_checked += checked;
+    let checked = threadsessions::held(state, thread, sessions).and_then(|held| {
+        threadsessions::kept(state, thread, &world.rows(thread)).map(|kept| (held, kept))
+    });
+    match checked {
+        Ok((held, kept)) => {
+            stats.session_blobs_checked += held + kept.blobs;
+            stats.session_stored_bytes_max = stats.session_stored_bytes_max.max(kept.bytes);
             true
         }
         Err(error) => {
@@ -1179,7 +1435,13 @@ fn held(world: &World, thread: &str, state: &ThreadState, stats: &mut ThreadScop
     }
 }
 
-fn agrees(rng: &mut Rng, world: &World, log: ThreadLog, thread: &str, stats: &mut ThreadScopeStats) {
+fn agrees(
+    rng: &mut Rng,
+    world: &World,
+    log: ThreadLog,
+    thread: &str,
+    stats: &mut ThreadScopeStats,
+) {
     let Some(mut sessions) = world.sessions.borrow_mut().remove(thread) else {
         return;
     };
@@ -1188,7 +1450,10 @@ fn agrees(rng: &mut Rng, world: &World, log: ThreadLog, thread: &str, stats: &mu
         "a session fold",
         threadsessions::agrees(rng, &ThreadFacts::new(Arc::new(log)), thread, &mut sessions),
     );
-    world.sessions.borrow_mut().insert(thread.to_owned(), sessions);
+    world
+        .sessions
+        .borrow_mut()
+        .insert(thread.to_owned(), sessions);
     match checked {
         Some(Ok(checked)) => stats.session_checks += checked,
         Some(Err(error)) => flag(&world.wrong, format!("sessions: {error}")),
@@ -1210,7 +1475,13 @@ fn scope_records(body: &str) -> Vec<Record> {
     }
 }
 
-fn bounded(world: &World, thread: &str, manifest: &Manifest, state: &ThreadState, stats: &mut ThreadScopeStats) {
+fn bounded(
+    world: &World,
+    thread: &str,
+    manifest: &Manifest,
+    state: &ThreadState,
+    stats: &mut ThreadScopeStats,
+) {
     let rows = world.rows(thread);
     let recent = world.thread.recent_rows as u64;
     let floor = state.legacy().map_or(0, |legacy| legacy.next);
@@ -1298,7 +1569,11 @@ fn renumbered(world: &World, thread: &str) {
     }
 }
 
-fn cold(world: &World, thread: &str, stats: &mut ThreadScopeStats) -> Option<Result<ThreadState, String>> {
+fn cold(
+    world: &World,
+    thread: &str,
+    stats: &mut ThreadScopeStats,
+) -> Option<Result<ThreadState, String>> {
     let manifest = world.witness.manifests(thread).last().cloned()?;
     let mut state = match decoded(world, &manifest) {
         Ok(state) => state,
@@ -1321,7 +1596,7 @@ fn colds(world: &World, stats: &mut ThreadScopeStats) {
     for thread in &world.threads {
         if !world.witness.manifests(thread).is_empty() {
             adopted(world, thread, stats);
-            session_base(world, thread);
+            session_base(world, thread, stats);
         }
         renumbered(world, thread);
         let Some(loaded) = cold(world, thread, stats) else {
@@ -1384,7 +1659,10 @@ fn legacy(world: &World, stats: &mut ThreadScopeStats) {
             if let Err(error) = fold.load(row.seq + 1, &row.plain) {
                 flag(
                     &world.wrong,
-                    format!("the turn log fold refuses row {} of {thread}: {error}", row.seq),
+                    format!(
+                        "the turn log fold refuses row {} of {thread}: {error}",
+                        row.seq
+                    ),
                 );
                 return;
             }
@@ -1396,7 +1674,14 @@ fn legacy(world: &World, stats: &mut ThreadScopeStats) {
         let theirs: Vec<(String, &str, String, u64)> = fold
             .turns()
             .iter()
-            .map(|turn| (turn.id.clone(), phase(&turn.phase), turn.digest.clone(), turn.first))
+            .map(|turn| {
+                (
+                    turn.id.clone(),
+                    phase(&turn.phase),
+                    turn.digest.clone(),
+                    turn.first,
+                )
+            })
             .collect();
         let mut mine: Vec<(String, &str, String, u64)> = Vec::new();
         for turn in fold.turns() {
@@ -1412,7 +1697,12 @@ fn legacy(world: &World, stats: &mut ThreadScopeStats) {
                 .and_then(|probe| probe.turn),
             };
             if let Some(held) = held {
-                mine.push((held.id.clone(), phase(&held.phase), held.digest.clone(), held.first));
+                mine.push((
+                    held.id.clone(),
+                    phase(&held.phase),
+                    held.digest.clone(),
+                    held.first,
+                ));
             }
         }
         let unknown: Vec<&str> = ours
@@ -1456,7 +1746,12 @@ fn legacy(world: &World, stats: &mut ThreadScopeStats) {
     }
 }
 
-type Recovered = (Vec<String>, Vec<(String, Option<String>)>, Vec<(String, u64)>, bool);
+type Recovered = (
+    Vec<String>,
+    Vec<(String, Option<String>)>,
+    Vec<(String, u64)>,
+    bool,
+);
 
 fn recovered(fold: &Fold) -> Recovered {
     (
@@ -1489,7 +1784,13 @@ fn recovered_ours(state: &ThreadState) -> Recovered {
     )
 }
 
-fn crash(world: &World, nodes: &mut Vec<Node>, at: usize, generation: &mut u64, stats: &mut ThreadScopeStats) {
+fn crash(
+    world: &World,
+    nodes: &mut Vec<Node>,
+    at: usize,
+    generation: &mut u64,
+    stats: &mut ThreadScopeStats,
+) {
     let gone = nodes.remove(at);
     let runtime = gone.logs.scopes().stats();
     let (adoptions, rows) = world.gone.get();
@@ -1520,7 +1821,9 @@ fn step(
         crash(world, nodes, at, generation, stats);
     } else if rng.chance(RELEASE_PPM) {
         let at = rng.pick(nodes.len());
-        let part = nanocode_partitions::Partition(u32::try_from(rng.below(u64::from(PARTS))).expect("a partition fits"));
+        let part = nanocode_partitions::Partition(
+            u32::try_from(rng.below(u64::from(PARTS))).expect("a partition fits"),
+        );
         if driven(world, "a release", nodes[at].logs.scopes().release(part)).is_some() {
             stats.releases += 1;
         }
@@ -1606,7 +1909,13 @@ pub(crate) fn world(rng: &mut Rng, time: &Arc<Clock>) -> World {
     }
 }
 
-fn session_history(rng: &mut Rng, world: &World, host: &Arc<dyn LogHost>, thread: &str, stats: &mut ThreadScopeStats) {
+fn session_history(
+    rng: &mut Rng,
+    world: &World,
+    host: &Arc<dyn LogHost>,
+    thread: &str,
+    stats: &mut ThreadScopeStats,
+) {
     let written = driven(
         world,
         "an old writer's sessions",
@@ -1618,9 +1927,15 @@ fn session_history(rng: &mut Rng, world: &World, host: &Arc<dyn LogHost>, thread
             stats.session_turns += sessions.turns;
             stats.session_turns_max = stats.session_turns_max.max(sessions.turns);
             stats.session_bytes_max = stats.session_bytes_max.max(sessions.bytes);
-            world.sessions.borrow_mut().insert(thread.to_owned(), sessions);
+            world
+                .sessions
+                .borrow_mut()
+                .insert(thread.to_owned(), sessions);
         }
-        Some(Err(error)) => flag(&world.wrong, format!("the old writer's sessions of {thread}: {error}")),
+        Some(Err(error)) => flag(
+            &world.wrong,
+            format!("the old writer's sessions of {thread}: {error}"),
+        ),
         None => {}
     }
 }
@@ -1642,7 +1957,10 @@ fn history(rng: &mut Rng, world: &mut World, stats: &mut ThreadScopeStats) {
         let legacy = match written {
             Some(Ok(legacy)) => legacy,
             Some(Err(error)) => {
-                flag(&world.wrong, format!("the legacy history of {thread}: {error}"));
+                flag(
+                    &world.wrong,
+                    format!("the legacy history of {thread}: {error}"),
+                );
                 return;
             }
             None => return,
@@ -1656,7 +1974,10 @@ fn history(rng: &mut Rng, world: &mut World, stats: &mut ThreadScopeStats) {
         ) {
             Some(Ok(theirs)) => theirs,
             Some(Err(error)) => {
-                flag(&world.wrong, format!("the legacy view of {thread}: {error}"));
+                flag(
+                    &world.wrong,
+                    format!("the legacy view of {thread}: {error}"),
+                );
                 return;
             }
             None => return,
@@ -1698,10 +2019,18 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
     thread_scope_sim::mutate(mutation.0);
     scope_sim::mutate(mutation.1);
     nanocode_turnlog::sim::mutate(mutation.2);
+    nanocode::claude::sim::mutate(mutation.3);
     let mut generation = 0;
     let mut turns = BTreeMap::new();
     for _ in 0..steps {
-        step(&mut rng, &world, &mut nodes, &mut generation, &mut turns, &mut stats);
+        step(
+            &mut rng,
+            &world,
+            &mut nodes,
+            &mut generation,
+            &mut turns,
+            &mut stats,
+        );
         if world.wrong.read(Option::is_some) {
             break;
         }
@@ -1787,6 +2116,13 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
         }
     }
     if world.wrong.read(Option::is_none) {
+        let warm = self::world(&mut rng, time);
+        crate::threadwarm::run(&mut rng, &warm);
+        if let Some(wrong) = warm.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
         let opens = self::world(&mut rng, time);
         crate::threadopens::run(&mut rng, &opens);
         opens.net.nodes.set(Vec::new());
@@ -1797,6 +2133,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
     thread_scope_sim::mutate(Mutation::None);
     scope_sim::mutate(ScopeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
+    nanocode::claude::sim::mutate(ClaudeMutation::None);
     let (adoptions, adoption_rows) = world.gone.get();
     stats.adoptions += adoptions;
     stats.adoption_rows += adoption_rows;

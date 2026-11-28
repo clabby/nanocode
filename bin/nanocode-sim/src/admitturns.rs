@@ -14,7 +14,7 @@ use nanocode::{
 };
 use nanocode_agent_core::ExecutionPolicyDisposition;
 use nanocode_durability_core::{StoreError, StoreFuture};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Slot};
 use nanocode_turnlog::{Compaction, Extension, LogHost, Rider, ScopeRows, StoredCheckpoint, Write};
 use serde_json::json;
 
@@ -26,7 +26,7 @@ use crate::{
 
 const THREADS: Range<u64> = 16..96;
 const CAPACITY: Range<u64> = 1..5;
-const READ_MS: u64 = 5;
+pub(crate) const READ_MS: u64 = 5;
 const WAVES_PER_ADMISSION: u64 = 4;
 const READS_PER_OPEN_MAX: u64 = 8;
 const DEADLINE_MARGIN: u64 = 2;
@@ -49,13 +49,32 @@ impl TurnStats {
     }
 }
 
-struct Slow {
+pub(crate) struct Slow {
     log: Arc<dyn LogHost>,
     capacity: u32,
     slow: AtomicBool,
+    stale: Slot<ScopeRows>,
 }
 
 impl Slow {
+    pub(crate) fn new(log: Arc<dyn LogHost>, capacity: u32) -> Self {
+        Self {
+            log,
+            capacity,
+            slow: AtomicBool::new(false),
+            stale: Slot::new(None),
+        }
+    }
+
+    pub(crate) fn stale_load(&self, rows: ScopeRows) {
+        assert!(self.stale.put(rows).is_none(), "one stale load waits at a time");
+        assert!(!self.stale.is_empty(), "a stale load waits for the next load");
+    }
+
+    pub(crate) fn paced(&self, slow: bool) {
+        self.slow.store(slow, Ordering::Relaxed);
+    }
+
     async fn read<T>(&self, call: StoreFuture<'_, Result<T, StoreError>>) -> Result<T, StoreError> {
         if self.slow.load(Ordering::Relaxed) {
             nanocode_platform::sleep(Duration::from_millis(READ_MS)).await;
@@ -98,6 +117,9 @@ impl LogHost for Slow {
     }
 
     fn load<'a>(&'a self, scope: &'a str) -> StoreFuture<'a, Result<ScopeRows, StoreError>> {
+        if let Some(rows) = self.stale.take() {
+            return Box::pin(std::future::ready(Ok(rows)));
+        }
         Box::pin(self.read(self.log.load(scope)))
     }
 
@@ -176,11 +198,7 @@ struct Pod {
 fn pod(world: &World, name: &str, capacity: u32, anchored: bool) -> (threadscope::Node, Pod) {
     let mut kept = None;
     let node = world.node_wrapped(name, |log| {
-        let slow = Arc::new(Slow {
-            log,
-            capacity,
-            slow: AtomicBool::new(false),
-        });
+        let slow = Arc::new(Slow::new(log, capacity));
         kept = Some(Arc::clone(&slow));
         (slow as Arc<dyn LogHost>, None)
     });
@@ -403,7 +421,7 @@ fn restarted(
     } else {
         None
     };
-    pod.slow.slow.store(true, Ordering::Relaxed);
+    pod.slow.paced(true);
     let answers = burst(world, rng, plan, &pod)?;
     drop(anchored);
     Some((pod, answers))

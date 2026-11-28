@@ -281,6 +281,7 @@ pub struct Fold {
     fact_segments: Vec<Segment>,
     folded_through: u64,
     uncached: BTreeMap<String, u64>,
+    warmed: Vec<String>,
     blob_seqs: Vec<u64>,
     unsequenced_blobs: u32,
     state_names: Vec<String>,
@@ -819,6 +820,7 @@ impl Fold {
             return Ok(());
         };
         pendings.push(pending);
+        self.warmed.push(owner.to_owned());
         let legacy = entry.legacy;
         self.owners.insert(
             owner.to_owned(),
@@ -868,6 +870,7 @@ impl Fold {
                 {
                     if let Some(Owner::Cold { entry, pending }) = self.owners.remove(other) {
                         pendings.push(pending);
+                        self.warmed.push(other.to_owned());
                         self.owners.insert(
                             other.to_owned(),
                             Owner::Warm {
@@ -919,7 +922,36 @@ impl Fold {
         }
     }
 
+    pub(crate) fn take_warmed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warmed)
+    }
+
+    pub(crate) fn cool(&mut self, owners: &[String]) {
+        for owner in owners {
+            let Some(end) = owner.find('\n') else {
+                continue;
+            };
+            let clean = matches!(self.owners.get(owner), Some(Owner::Warm { delta, entry }) if delta.is_empty() && !entry.legacy && !entry.sections.is_empty());
+            if !clean || end == 0 {
+                continue;
+            }
+            let Some(Owner::Warm { entry, .. }) = self.owners.remove(owner) else {
+                continue;
+            };
+            self.stored.remove(owner);
+            self.dead.remove(owner);
+            self.owners.insert(
+                owner.clone(),
+                Owner::Cold {
+                    entry,
+                    pending: Vec::new(),
+                },
+            );
+        }
+    }
+
     pub(crate) fn evict(&mut self) {
+        self.warmed.clear();
         let read = std::mem::take(&mut self.read);
         let evicted = self
             .owners
@@ -1369,6 +1401,30 @@ impl Fold {
         self.chains.get(&row).copied()
     }
 
+    pub(crate) fn chain_links(&self, section: Section) -> Option<Vec<std::ops::Range<u64>>> {
+        let keyframe = self.keyframe(section.row)?;
+        assert!(
+            keyframe <= section.row,
+            "turn log chain at row {} starts after it",
+            section.row
+        );
+        let mut links = Vec::new();
+        for (&row, &first) in self.chains.range(keyframe..section.row) {
+            if first != keyframe {
+                continue;
+            }
+            let (rows, _) = self.groups.get(&row).or_else(|| self.placed.get(&row))?;
+            links.push(row..row + rows);
+        }
+        links.push(section.row..section.row + section.rows);
+        assert!(
+            links.windows(2).all(|pair| pair[0].end <= pair[1].start),
+            "turn log chain links at row {} overlap",
+            section.row
+        );
+        (links.first().map(|link| link.start) == Some(keyframe)).then_some(links)
+    }
+
     pub(crate) fn chains_of(&self, groups: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, u64)> {
         self.chains
             .iter()
@@ -1603,6 +1659,14 @@ impl Fold {
     #[must_use]
     pub fn retired_turns(&self) -> usize {
         self.retired.len()
+    }
+
+    pub fn retired_tags(&self) -> impl Iterator<Item = u128> + '_ {
+        self.retired.keys().copied()
+    }
+
+    pub fn fact_states(&self) -> impl Iterator<Item = &str> {
+        self.state_index.keys().map(String::as_str)
     }
 
     fn retired_value(&self) -> Result<Box<RawValue>, StoreError> {
@@ -2510,6 +2574,13 @@ impl Fold {
             InputKind::Steer { .. } => return Ok(()),
         };
         self.fold_in(&record, None)
+    }
+
+    #[must_use]
+    pub fn knows_state(&self, state: &str) -> bool {
+        self.checkpoints.contains_key(state)
+            || self.owners.contains_key(state)
+            || self.state_index.contains_key(state)
     }
 
     #[must_use]

@@ -189,7 +189,9 @@ impl FactSink for Observed<'_> {
 
 impl OneLog {
     async fn replayed(&self, scope: &Scope) -> Result<Replay, StoreError> {
-        self.replayed_after(scope, None).await
+        self.replayed_after(scope, None)
+            .await
+            .map(|(replay, _)| replay)
     }
 
     async fn replayed_cached(
@@ -197,7 +199,7 @@ impl OneLog {
         scope: &Scope,
         family: &str,
         format: u32,
-    ) -> Result<Replay, StoreError> {
+    ) -> Result<(Replay, u64), StoreError> {
         let key = (scope.state.clone(), scope.turns);
         let remembered = self
             .remembered
@@ -208,11 +210,13 @@ impl OneLog {
                 monotonic_counter.nc.facts.replays_remembered = 1_u64
             });
             if sim::mutated(sim::Mutation::RememberedSkipsTail) {
-                return Ok(Replay {
+                let head = remembered.seq;
+                let replay = Replay {
                     snapshot: Some(Snapshot::clone(&remembered)),
                     facts: Vec::new(),
                     blobs: std::collections::BTreeMap::new(),
-                });
+                };
+                return Ok((replay, head));
             }
             return self
                 .replayed_after(scope, Some(Snapshot::clone(&remembered)))
@@ -246,15 +250,15 @@ impl OneLog {
         &self,
         scope: &Scope,
         snapshot: Option<Snapshot>,
-    ) -> Result<Replay, StoreError> {
+    ) -> Result<(Replay, u64), StoreError> {
         let mut after = snapshot.as_ref().map_or(0, |snapshot| snapshot.seq);
         if snapshot.is_some() && sim::mutated(sim::Mutation::CacheGap) {
             after += 1;
         }
         let held = scope.clone();
-        let facts = self
+        let (facts, head) = self
             .log
-            .facts_from(after, Vec::new(), move |facts, seq, state, fact| {
+            .facts_through(after, Vec::new(), move |facts, seq, state, fact| {
                 if in_scope(&held, state, fact) {
                     facts.push((seq, fact.clone()));
                 }
@@ -268,51 +272,51 @@ impl OneLog {
             })
             .await;
         let blobs = self.log.blobs(&digests).await?;
-        Ok(Replay {
+        let replay = Replay {
             snapshot,
             facts,
             blobs,
-        })
+        };
+        Ok((replay, head))
     }
 
     async fn appended(&self, scope: &Scope, after: u64, write: Append) -> Result<u64, StoreError> {
         let scope = scope.clone();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let scope = &scope;
-                    writing.secure().await?;
-                    let mut facts = Vec::new();
-                    if after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped) {
-                        writing
-                            .facts_from(after, |seq, held, fact| {
-                                if in_scope(scope, held, fact) {
-                                    facts.push((seq, fact.clone()));
-                                }
-                            })
-                            .await?;
-                    }
-                    let digests = wanted(writing.fold(), &facts);
-                    let blobs = writing.blobs(&digests).await?;
-                    let unseen = Replay {
-                        snapshot: None,
-                        facts,
-                        blobs,
-                    };
-                    let mut sink = Observed {
-                        writing: writing,
-                        state: &scope.state,
-                        point: Point::Progress,
-                    };
-                    let seq = write(unseen, &mut sink)?;
-                    let point = sink.point;
-                    if !sim::mutated(sim::Mutation::CommitBuffered) {
-                        writing.commit(point).await?;
-                    }
-                    Ok(seq)
-                })
+        self.appends(move |writing| {
+            Box::pin(async move {
+                let scope = &scope;
+                writing.secure().await?;
+                let mut facts = Vec::new();
+                if after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped) {
+                    writing
+                        .facts_from(after, |seq, held, fact| {
+                            if in_scope(scope, held, fact) {
+                                facts.push((seq, fact.clone()));
+                            }
+                        })
+                        .await?;
+                }
+                let digests = wanted(writing.fold(), &facts);
+                let blobs = writing.blobs(&digests).await?;
+                let unseen = Replay {
+                    snapshot: None,
+                    facts,
+                    blobs,
+                };
+                let mut sink = Observed {
+                    writing: writing,
+                    state: &scope.state,
+                    point: Point::Progress,
+                };
+                let seq = write(unseen, &mut sink)?;
+                let point = sink.point;
+                if !sim::mutated(sim::Mutation::CommitBuffered) {
+                    writing.commit_grouped(point).await?;
+                }
+                Ok(seq)
             })
-            .await
+        })
+        .await
     }
 }
 
@@ -326,11 +330,29 @@ impl FactLog for Scoped {
         family: &'a str,
         format: u32,
     ) -> StoreFuture<'a, Result<Replay, StoreError>> {
+        Box::pin(async move {
+            self.log
+                .replayed_cached(&self.scope, family, format)
+                .await
+                .map(|(replay, _)| replay)
+        })
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
         Box::pin(self.log.replayed_cached(&self.scope, family, format))
     }
 
     fn append<'a>(&'a self, after: u64, write: Append) -> StoreFuture<'a, Result<u64, StoreError>> {
         Box::pin(self.log.appended(&self.scope, after, write))
+    }
+
+    fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
+        let state = self.scope.state.clone();
+        Box::pin(async move { Ok(self.log.log.read(move |fold| fold.logs_facts(&state)).await) })
     }
 
     fn remember(&self, snapshot: Snapshot) {
@@ -400,50 +422,48 @@ pub(super) fn settle(
 impl OneLog {
     pub(super) async fn abandoned(&self, call_id: &str) -> Result<Option<ToolOutput>, StoreError> {
         let call_id = call_id.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let call_id = call_id.as_str();
-                    let Some(state) = writing
-                        .fold()
-                        .intents()
-                        .find(|(open, _, _)| *open == call_id)
-                        .map(|(_, state, _)| state.map(str::to_owned))
-                    else {
-                        return Ok(None);
-                    };
-                    if sim::mutated(sim::Mutation::AbandonUnsettled) {
-                        return Ok(Some(ToolOutput::error(UNKNOWN_OUTCOME)));
-                    }
-                    let result: OwnedFact<Box<RawValue>> = Fact::EffectResult(EffectResult {
-                        call_id: call_id.to_owned(),
-                        output: unknown_outcome()?,
-                    });
-                    writing.append_owned(state.as_deref(), &result)?;
-                    writing.commit(Point::Cancel).await?;
-                    Ok(Some(ToolOutput::error(UNKNOWN_OUTCOME)))
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let call_id = call_id.as_str();
+                let Some(state) = writing
+                    .fold()
+                    .intents()
+                    .find(|(open, _, _)| *open == call_id)
+                    .map(|(_, state, _)| state.map(str::to_owned))
+                else {
+                    return Ok(None);
+                };
+                if sim::mutated(sim::Mutation::AbandonUnsettled) {
+                    return Ok(Some(ToolOutput::error(UNKNOWN_OUTCOME)));
+                }
+                let result: OwnedFact<Box<RawValue>> = Fact::EffectResult(EffectResult {
+                    call_id: call_id.to_owned(),
+                    output: unknown_outcome()?,
+                });
+                writing.append_owned(state.as_deref(), &result)?;
+                writing.commit(Point::Cancel).await?;
+                Ok(Some(ToolOutput::error(UNKNOWN_OUTCOME)))
             })
-            .await
+        })
+        .await
     }
 
     pub async fn settle_intents(&self, turn: &str) -> Result<Vec<String>, StoreError> {
         let turn = turn.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let turn = turn.as_str();
-                    writing.secure().await?;
-                    if sim::mutated(sim::Mutation::IntentReplayed) {
-                        return Ok(Vec::new());
-                    }
-                    let settled = settle(writing, turn, Owners::TurnOrNone)?;
-                    if !settled.is_empty() {
-                        writing.commit(Point::Recovery).await?;
-                    }
-                    Ok(settled)
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let turn = turn.as_str();
+                writing.secure().await?;
+                if sim::mutated(sim::Mutation::IntentReplayed) {
+                    return Ok(Vec::new());
+                }
+                let settled = settle(writing, turn, Owners::TurnOrNone)?;
+                if !settled.is_empty() {
+                    writing.commit(Point::Recovery).await?;
+                }
+                Ok(settled)
             })
-            .await
+        })
+        .await
     }
 }

@@ -32,6 +32,7 @@ pub enum Command {
 pub struct LoginArgs {
     pub google: GoogleArgs,
     pub no_browser: bool,
+    pub opencode: bool,
 }
 
 impl LoginArgs {
@@ -39,14 +40,16 @@ impl LoginArgs {
         let (name, matches) = matches.subcommand().expect("login requires a subcommand");
         let mut google = GoogleArgs::from_matches(matches);
         match name {
-            "google" => {}
+            "google" | "opencode" => {}
             "antigravity" => google.auth = Some(GoogleAuthArg::Antigravity),
+            "google-ai-plan" => google.auth = Some(GoogleAuthArg::GoogleAiPlan),
             "vertex" => google.auth = Some(GoogleAuthArg::Vertex),
             other => unreachable!("{other} is not a login subcommand"),
         }
         Self {
             google,
-            no_browser: matches.flag("no_browser"),
+            no_browser: name != "opencode" && matches.flag("no_browser"),
+            opencode: name == "opencode",
         }
     }
 }
@@ -183,6 +186,26 @@ impl CodexOrchestrationArg {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotifyArg {
+    Auto,
+    Osc9,
+    Osc777,
+    Bell,
+    Off,
+}
+
+impl NotifyArg {
+    const ALL: [Self; 5] = [Self::Auto, Self::Osc9, Self::Osc777, Self::Bell, Self::Off];
+    const CHOICES: [Choice; 5] = [
+        Choice::new("auto").help("A desktop notification in terminals known to show one (OSC 777 in Ghostty and terminals that answer OSC 7501, such as Rex; OSC 9 in iTerm2, WezTerm, Warp and Kitty), the bell elsewhere"),
+        Choice::new("osc9").help("A desktop notification with OSC 9"),
+        Choice::new("osc777").help("A desktop notification with a title, with OSC 777"),
+        Choice::new("bell").help("The terminal bell"),
+        Choice::new("off").help("No notification"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptPickArg {
     Verifier,
     SelfCheck,
@@ -228,6 +251,7 @@ impl GatewayArg {
 pub enum GoogleAuthArg {
     Auto,
     Antigravity,
+    GoogleAiPlan,
     ApiKey,
     Vertex,
     VertexExpress,
@@ -235,19 +259,21 @@ pub enum GoogleAuthArg {
 }
 
 impl GoogleAuthArg {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Auto,
         Self::Antigravity,
+        Self::GoogleAiPlan,
         Self::ApiKey,
         Self::Vertex,
         Self::VertexExpress,
         Self::Gateway,
     ];
-    const CHOICES: [Choice; 6] = [
+    const CHOICES: [Choice; 7] = [
         Choice::new("auto").help(
-            "Pick the first that is configured: AGY_LLM_GATEWAY_URL, GOOGLE_GENAI_USE_VERTEXAI, GEMINI_API_KEY or GOOGLE_API_KEY, then a saved Antigravity subscription, then Application Default Credentials for Vertex AI; explicit Google Cloud project, location or credential paths keep Vertex AI",
+            "Pick the first that is configured: AGY_LLM_GATEWAY_URL, GOOGLE_GENAI_USE_VERTEXAI, GEMINI_API_KEY or GOOGLE_API_KEY, then a saved Google AI plan sign-in, then a saved Antigravity subscription, then Application Default Credentials for Vertex AI; explicit Google Cloud project, location or credential paths keep Vertex AI",
         ),
         Choice::new("antigravity").help("Opt in to unsupported Google consumer subscription access; third-party use can restrict your Antigravity or Gemini CLI access"),
+        Choice::new("google-ai-plan").help("Your Google AI plan's quota through the Interactions API, after nanocode login google-ai-plan with a Google-approved OAuth client"),
         Choice::new("api-key").help("Gemini API with GEMINI_API_KEY or GOOGLE_API_KEY"),
         Choice::new("vertex").help(
             "Vertex AI with Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, gcloud auth application-default login, the metadata server or gcloud)",
@@ -261,6 +287,7 @@ impl GoogleAuthArg {
         match self {
             Self::Auto => None,
             Self::Antigravity => Some(AuthMethod::Antigravity),
+            Self::GoogleAiPlan => Some(AuthMethod::GoogleAiPlan),
             Self::ApiKey => Some(AuthMethod::ApiKey),
             Self::Vertex => Some(AuthMethod::Vertex),
             Self::VertexExpress => Some(AuthMethod::VertexExpress),
@@ -397,6 +424,10 @@ const SESSION: Group = Group::new(&[
         .long("no-alt-screen")
         .env("NANOCODE_NO_ALT_SCREEN")
         .help("Draw on the main screen so transcript lines that scroll off the top stay in the terminal's scrollback, for tmux copy mode and terminal search"),
+    Argument::value("notify", "METHOD", Parser::Choice(&NotifyArg::CHOICES))
+        .long("notify")
+        .env("NANOCODE_NOTIFY")
+        .help("How to notify when a turn finishes, fails or needs sign-in while the terminal is unfocused: auto (the default), osc9, osc777, bell or off"),
     Argument::value("codex_orchestration", "MODE", Parser::Choice(&CodexOrchestrationArg::CHOICES))
         .long("codex-orchestration")
         .env("NANOCODE_CODEX_ORCHESTRATION")
@@ -560,7 +591,7 @@ const GOOGLE: Group = Group::named(
             .long("google-auth")
             .env("NANOCODE_GOOGLE_AUTH")
             .help(
-                "How the antigravity harness reaches Gemini: auto (the default), antigravity (unsupported consumer subscription), api-key, vertex, vertex-express or gateway",
+                "How the antigravity harness reaches Gemini: auto (the default), antigravity (unsupported consumer subscription), google-ai-plan (your Google AI plan's quota), api-key, vertex, vertex-express or gateway",
             ),
         Argument::value("google_project", "PROJECT", Parser::Text)
             .long("google-project")
@@ -731,9 +762,15 @@ const LOGIN: arguments::Command = arguments::Command::new("login")
         arguments::Command::new("antigravity")
             .about("Sign in to your Antigravity subscription without a client key or billing project; third-party use can restrict account access")
             .groups(&[LOGIN_GOOGLE]),
+        arguments::Command::new("google-ai-plan")
+            .about("Sign in to your Google AI plan with a Google-approved OAuth client from NANOCODE_GOOGLE_AI_PLAN_CLIENT_ID and NANOCODE_GOOGLE_AI_PLAN_CLIENT_SECRET; Gemini then runs on the plan's quota")
+            .groups(&[LOGIN_GOOGLE]),
         arguments::Command::new("vertex")
             .about("Set up Google Cloud Application Default Credentials and a Vertex AI project")
             .groups(&[GOOGLE]),
+        arguments::Command::new("opencode")
+            .aliases(&[Alias::visible("opencode-go")])
+            .about("Sign in to OpenCode in the browser; opencode-go/<model> then runs on your OpenCode Go subscription"),
     ]);
 
 const SETUP: arguments::Command = arguments::Command::new("setup")
@@ -898,6 +935,7 @@ pub struct SessionArgs {
     pub home: Option<PathBuf>,
     pub no_mouse: bool,
     pub no_alt_screen: bool,
+    pub notify: Option<NotifyArg>,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<u64>,
     pub lean_tool_arguments: bool,
@@ -966,6 +1004,24 @@ impl GoogleArgs {
             })
         {
             return Ok(config);
+        }
+        let plan = nanocode::antigravity::PlanStore::locate(None, &lookup)?
+            .path()
+            .to_owned();
+        match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(plan))
+            .await
+            .map_err(|error| format!("could not check the saved Google AI plan sign-in: {error}"))?
+        {
+            Ok(_) => {
+                config.method = Some(nanocode::antigravity::AuthMethod::GoogleAiPlan);
+                return Ok(config);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not check the saved Google AI plan sign-in: {error}"
+                ));
+            }
         }
         let path = nanocode::antigravity::SubscriptionStore::locate(None, &lookup)?
             .path()
@@ -1050,6 +1106,7 @@ impl SessionArgs {
             home: matches.path("home"),
             no_mouse: matches.flag("no_mouse"),
             no_alt_screen: matches.flag("no_alt_screen"),
+            notify: matches.choice("notify").map(|index| NotifyArg::ALL[index]),
             no_reasoning_replay: matches.flag("no_reasoning_replay"),
             tool_output_token_limit: matches.u64("tool_output_token_limit"),
             lean_tool_arguments: matches.flag("lean_tool_arguments"),
@@ -1097,6 +1154,7 @@ impl SessionArgs {
             home: self.home.or(root.home),
             no_mouse: self.no_mouse || root.no_mouse,
             no_alt_screen: self.no_alt_screen || root.no_alt_screen,
+            notify: self.notify.or(root.notify),
             no_reasoning_replay: self.no_reasoning_replay || root.no_reasoning_replay,
             tool_output_token_limit: self
                 .tool_output_token_limit

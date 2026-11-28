@@ -9,14 +9,14 @@ use std::{
 
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_partitions::{Partition, Row};
-use nanocode_sync::{Atom, OrdMap, Slot, Vector, oneshot, watch};
+use nanocode_sync::{Atom, OrdMap, OrdSet, Slot, Vector, oneshot, watch};
 use nanocode_turnlog::{LogHost, SCAN_END, Stamps};
 
 use crate::{
     Adopted, Carry, Committed, Flushed, Part, Policy, Resident, ScopeError,
     checkpoint::{Checkpoints, Listing, Manifest, digest},
     lease::Leases,
-    meter::{Logs, Meter, Usage},
+    meter::{Logs, Meter, Tally, Usage},
     owner::{Ask, Chain, Checkpointed, Core, Life, Owner, Placed, Turn, Why},
     route::Route,
     sim::{self, Mutation},
@@ -44,6 +44,7 @@ pub struct Stats {
     pub checkpoint_listings_whole: u64,
     pub checkpoint_failures: u64,
     pub adoptions: u64,
+    pub adoption_resumes: u64,
     pub adoption_rows: u64,
     pub adoption_bytes: u64,
     pub evictions: u64,
@@ -58,6 +59,41 @@ pub struct Stats {
     pub usage: Usage,
     pub admissions: u64,
     pub admissions_busy: u64,
+    pub release_drops: u64,
+    pub unadopted: u64,
+    pub backfill_reads: u64,
+    pub backfill_failures: u64,
+    pub serving_queued: u64,
+    pub backfill_lanes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Backfilled {
+    pub adopted: u64,
+    pub resumed: u64,
+    pub raced: u64,
+    pub current: u64,
+    pub dropped: u64,
+    pub failed: Vec<(String, ScopeError)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Due {
+    part: Partition,
+    epoch: u64,
+}
+
+struct Quiet {
+    tally: Arc<Tally>,
+    seen: u64,
+}
+
+enum Backfill {
+    Adopted,
+    Resumed,
+    Raced,
+    Current,
+    Dropped,
 }
 
 pub struct Wiring<F: Resident> {
@@ -80,6 +116,7 @@ struct Loaded<S> {
     parts: u64,
     tail: Vec<(u64, String)>,
     adopted: Option<(u64, u64)>,
+    raced: bool,
 }
 
 struct Flights<V>(Atom<OrdMap<Arc<str>, Vector<Waiter<V>>>>);
@@ -166,6 +203,9 @@ pub(crate) struct Inner<F: Resident> {
     residents: Atom<OrdMap<Arc<str>, Arc<Owner<F>>>>,
     loads: Flights<Arc<Owner<F>>>,
     claims: Flights<u64>,
+    backfills: Atom<OrdMap<Arc<str>, Due>>,
+    quiet: Atom<OrdMap<Arc<str>, Arc<Quiet>>>,
+    running: Atom<OrdSet<Arc<str>>>,
     unreachable: Atom<BTreeSet<String>>,
     tick: AtomicU64,
     pub(crate) stats: Atom<Stats>,
@@ -363,6 +403,9 @@ impl<F: Resident> Scopes<F> {
                 residents: Atom::default(),
                 loads: Flights::new(),
                 claims: Flights::new(),
+                backfills: Atom::default(),
+                quiet: Atom::default(),
+                running: Atom::default(),
                 unreachable: Atom::default(),
                 tick: AtomicU64::new(0),
                 stats: Atom::default(),
@@ -455,6 +498,9 @@ impl<F: Resident> Scopes<F> {
             usage: self.inner.meter.usage(),
             admissions: admitted.admissions,
             admissions_busy: admitted.busy,
+            backfill_reads: admitted.backfill_reads,
+            serving_queued: admitted.queued,
+            backfill_lanes: admitted.lanes,
             ..self.inner.stats.read(|stats| *stats)
         }
     }
@@ -469,6 +515,16 @@ impl<F: Resident> Scopes<F> {
 
     pub fn read_capacity(&self) -> u32 {
         self.inner.meter.admission().capacity()
+    }
+
+    pub fn adopting(&self, scope: &str) -> bool {
+        self.inner
+            .backfills
+            .read(|backfills| backfills.contains_key(scope))
+    }
+
+    pub async fn backfill(&self) -> Backfilled {
+        self.inner.backfill().await
     }
 }
 
@@ -521,7 +577,66 @@ impl<F: Resident> Inner<F> {
             owner.lose();
             self.evicted(owner);
         }
+        self.unqueue(part);
         self.stats.update(|stats| stats.lost += lost.len() as u64);
+    }
+
+    fn unqueue(&self, part: Partition) {
+        self.backfills.update(|backfills| {
+            let dropped: Vec<Arc<str>> = backfills
+                .iter()
+                .filter(|(_, due)| due.part == part)
+                .map(|(scope, _)| Arc::clone(scope))
+                .collect();
+            for scope in &dropped {
+                backfills.remove(scope);
+            }
+        });
+        let unwatched: Vec<Arc<str>> = self.quiet.read(|quiet| {
+            quiet
+                .keys()
+                .filter(|scope| {
+                    !self
+                        .backfills
+                        .read(|backfills| backfills.contains_key(*scope))
+                })
+                .cloned()
+                .collect()
+        });
+        for scope in &unwatched {
+            self.unwatch(scope);
+        }
+    }
+
+    fn watch(&self, scope: &str) {
+        let name: Arc<str> = Arc::from(scope);
+        let tally = self.meter.enter(&name);
+        let quiet = Arc::new(Quiet { tally, seen: 0 });
+        self.quiet
+            .update(|watched| watched.insert(Arc::clone(&name), Arc::clone(&quiet)));
+    }
+
+    fn unwatch(&self, scope: &str) {
+        if let Some(quiet) = self.quiet.update(|quiet| quiet.remove(scope)) {
+            self.meter.leave(scope, &quiet.tally);
+        }
+    }
+
+    fn quiet(&self, scope: &Arc<str>) -> bool {
+        let Some(quiet) = self.quiet.read(|quiet| quiet.get(scope).cloned()) else {
+            return true;
+        };
+        let now = quiet.tally.usage().legacy.calls;
+        if now == quiet.seen {
+            return true;
+        }
+        let seen = Arc::new(Quiet {
+            tally: Arc::clone(&quiet.tally),
+            seen: now,
+        });
+        self.quiet
+            .update(|watched| watched.insert(Arc::clone(scope), Arc::clone(&seen)));
+        false
     }
 
     async fn get(self: &Arc<Self>, scope: &str) -> Result<Reached<F>, ScopeError> {
@@ -543,6 +658,10 @@ impl<F: Resident> Inner<F> {
                 }
             },
         };
+        if self.due(scope, epoch) {
+            self.stats.update(|stats| stats.unadopted += 1);
+            return Err(ScopeError::Unadopted);
+        }
         let owner = if sim::mutated(Mutation::ColdLoadDuplicated) {
             self.load(scope, part, epoch).await?
         } else {
@@ -619,7 +738,12 @@ impl<F: Resident> Inner<F> {
         }
         let name: Arc<str> = Arc::from(scope);
         let tally = self.meter.enter(&name);
-        let owner = match self.meter.admission().admitted(self.read(scope)).await {
+        let owner = match self
+            .meter
+            .admission()
+            .admitted(self.read(scope, Due { part, epoch }))
+            .await
+        {
             Ok(loaded) => {
                 let placed = Placed {
                     part,
@@ -636,7 +760,7 @@ impl<F: Resident> Inner<F> {
         owner
     }
 
-    async fn read(&self, scope: &str) -> Result<Loaded<F::State>, ScopeError> {
+    async fn read(&self, scope: &str, due: Due) -> Result<Loaded<F::State>, ScopeError> {
         let manifest = if sim::mutated(Mutation::CheckpointIndexesOnly) {
             None
         } else {
@@ -655,12 +779,263 @@ impl<F: Resident> Inner<F> {
                         parts,
                         tail,
                         adopted: None,
+                        raced: false,
                     }),
-                    Some((seq, _)) => self.adopted(scope, now, Some(*seq)).await,
+                    Some((seq, _)) => self.unadopted(scope, due, now, Some(*seq)).await,
                 }
             }
-            None => self.adopted(scope, now, None).await,
+            None => self.unadopted(scope, due, now, None).await,
         }
+    }
+
+    fn due(&self, scope: &str, epoch: u64) -> bool {
+        self.backfills
+            .read(|backfills| backfills.get(scope).is_some_and(|due| due.epoch == epoch))
+    }
+
+    fn queue(&self, scope: &str, due: Due) -> ScopeError {
+        let before = self
+            .backfills
+            .update(|backfills| backfills.insert(Arc::from(scope), due));
+        if before.is_none() {
+            self.watch(scope);
+        }
+        self.stats.update(|stats| stats.unadopted += 1);
+        ScopeError::Unadopted
+    }
+
+    fn undue(&self, scope: &str, due: Due) {
+        let removed = self.backfills.update(|backfills| {
+            if backfills.get(scope) == Some(&due) {
+                backfills.remove(scope);
+                return true;
+            }
+            false
+        });
+        if removed {
+            self.unwatch(scope);
+        }
+    }
+
+    async fn unadopted(
+        &self,
+        scope: &str,
+        due: Due,
+        now: u64,
+        foreign: Option<u64>,
+    ) -> Result<Loaded<F::State>, ScopeError> {
+        if sim::mutated(Mutation::AdoptInRequest) {
+            if let Some(loaded) = self.adoption(scope, now, foreign, None).await? {
+                return Ok(loaded);
+            }
+            return self.fresh(scope, due, now).await;
+        }
+        if foreign.is_some() || self.fold.adoption(&self.logs.load, scope).await? {
+            return Err(self.queue(scope, due));
+        }
+        self.fresh(scope, due, now).await
+    }
+
+    async fn fresh(&self, scope: &str, due: Due, now: u64) -> Result<Loaded<F::State>, ScopeError> {
+        let next = self.fold.first_row();
+        let tail = self.logs.load.scan(scope, next, SCAN_END).await?;
+        if tail.iter().any(|(_, row)| self.fold.foreign(row)) {
+            return Err(self.queue(scope, due));
+        }
+        Ok(Loaded {
+            state: self.fold.empty(),
+            next,
+            checkpointed: Checkpointed::empty(now),
+            parts: 0,
+            tail,
+            adopted: None,
+            raced: false,
+        })
+    }
+
+    async fn backfill(&self) -> Backfilled {
+        let mut tried: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut backfilled = Backfilled::default();
+        while let Some((scope, due)) = self.claim_due(&tried) {
+            let outcome = self.backfill_one(&scope, due).await;
+            self.running.update(|running| {
+                running.remove(&scope);
+            });
+            match outcome {
+                Ok(Backfill::Adopted) => backfilled.adopted += 1,
+                Ok(Backfill::Resumed) => {
+                    self.watch(&scope);
+                    backfilled.resumed += 1;
+                }
+                Ok(Backfill::Raced) => {
+                    if self.due(&scope, due.epoch) {
+                        self.watch(&scope);
+                    }
+                    backfilled.raced += 1;
+                }
+                Ok(Backfill::Current) => backfilled.current += 1,
+                Ok(Backfill::Dropped) => backfilled.dropped += 1,
+                Err(error) => {
+                    if self.due(&scope, due.epoch) {
+                        self.watch(&scope);
+                    }
+                    backfilled.failed.push((scope.as_ref().to_owned(), error));
+                }
+            }
+            tried.insert(scope);
+        }
+        let failures = backfilled.failed.len() as u64;
+        self.stats
+            .update(|stats| stats.backfill_failures += failures);
+        backfilled
+    }
+
+    fn claim_due(&self, tried: &BTreeSet<Arc<str>>) -> Option<(Arc<str>, Due)> {
+        let capacity = usize::try_from(self.meter.admission().capacity())
+            .expect("a read capacity fits in usize");
+        let budget = self.meter.admission().passes();
+        let passes = if sim::mutated(Mutation::BackfillStopsAtBudget) {
+            budget
+        } else {
+            budget.max(1)
+        };
+        let passes = usize::try_from(passes).expect("a pass count fits in usize");
+        let due: Vec<(Arc<str>, Due)> = self
+            .backfills
+            .read(|backfills| {
+                backfills
+                    .iter()
+                    .filter(|(scope, _)| !tried.contains(*scope))
+                    .map(|(scope, due)| (Arc::clone(scope), *due))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .filter(|(scope, _)| self.quiet(scope))
+            .collect();
+        let claimed = self.running.update(|running| {
+            if running.len() >= passes {
+                return None;
+            }
+            let next = due.iter().find(|(scope, _)| !running.contains(scope))?;
+            running.insert(Arc::clone(&next.0));
+            Some(next.clone())
+        });
+        assert!(
+            self.running.read(OrdSet::len) <= capacity,
+            "at most the read capacity of backfills run at once"
+        );
+        claimed
+    }
+
+    async fn backfill_one(&self, scope: &Arc<str>, due: Due) -> Result<Backfill, ScopeError> {
+        if self.leases.held(due.part) != Some(due.epoch) {
+            self.undue(scope, due);
+            return Ok(Backfill::Dropped);
+        }
+        let tally = self.meter.enter(scope);
+        let admission = self.meter.admission();
+        let loaded = if sim::mutated(Mutation::BackfillTakesServingLanes) {
+            admission.admitted(self.backfilled(scope)).await
+        } else {
+            self.backfilled(scope).await
+        };
+        let placed = Placed {
+            part: due.part,
+            epoch: due.epoch,
+            tally: Arc::clone(&tally),
+        };
+        let landed = match loaded {
+            Ok(Some(loaded)) if self.leases.held(due.part) == Some(due.epoch) && loaded.raced => {
+                self.sealed(Arc::clone(scope), placed, loaded)
+                    .await
+                    .map(|()| Backfill::Resumed)
+            }
+            Ok(Some(loaded)) if self.leases.held(due.part) == Some(due.epoch) => self
+                .resident_from(Arc::clone(scope), placed, loaded)
+                .await
+                .map(|_| Backfill::Adopted),
+            Ok(Some(_)) => Ok(Backfill::Dropped),
+            Ok(None) => Ok(Backfill::Current),
+            Err(ScopeError::Store(StoreError::Conflict { .. })) => Ok(Backfill::Raced),
+            Err(error) => Err(error),
+        };
+        if !matches!(landed, Ok(Backfill::Adopted)) {
+            self.meter.leave(scope, &tally);
+        }
+        if matches!(
+            landed,
+            Ok(Backfill::Adopted | Backfill::Current | Backfill::Dropped)
+        ) {
+            self.undue(scope, due);
+        }
+        landed
+    }
+
+    async fn backfilled(&self, scope: &str) -> Result<Option<Loaded<F::State>>, ScopeError> {
+        let admission = self.meter.admission();
+        let now = (self.clock)();
+        let Some(manifest) = admission.backfilled(self.meter.latest(scope)).await? else {
+            return self.adoption(scope, now, None, None).await;
+        };
+        let tail = self.logs.adopt.scan(scope, manifest.seq, SCAN_END).await?;
+        let Some((foreign, _)) = tail.iter().find(|(_, row)| self.fold.foreign(row)) else {
+            return Ok(None);
+        };
+        let foreign = *foreign;
+        drop(tail);
+        if sim::mutated(Mutation::BackfillRereadsHistory) {
+            return self.adoption(scope, now, Some(foreign), None).await;
+        }
+        let at = manifest.seq;
+        let (checkpointed, next, _, _) = admission
+            .backfilled(self.restore(scope, manifest, now))
+            .await?;
+        assert_eq!(
+            next, at,
+            "a restored checkpoint of {scope} resumes at its manifest"
+        );
+        assert!(
+            foreign >= at,
+            "a foreign row of {scope} lies past its checkpoint"
+        );
+        self.adoption(scope, now, Some(foreign), Some(checkpointed))
+            .await
+    }
+
+    async fn sealed(
+        &self,
+        scope: Arc<str>,
+        placed: Placed,
+        loaded: Loaded<F::State>,
+    ) -> Result<(), ScopeError> {
+        assert!(
+            loaded.raced,
+            "only a raced adoption of {scope} is sealed aside"
+        );
+        assert!(
+            loaded.tail.is_empty(),
+            "a raced adoption of {scope} seals the state it read, without the rows past it"
+        );
+        let Some((rows, bytes)) = loaded.adopted else {
+            panic!("a raced adoption of {scope} counts what it read");
+        };
+        let weight = self.fold.weight(&loaded.state);
+        let core = Core {
+            state: Arc::new(loaded.state),
+            next: loaded.next,
+            since: 0,
+            checkpointed: loaded.checkpointed,
+            staged: None,
+            stamps: Stamps::new(placed.epoch),
+        };
+        let owner = Owner::new(scope, placed, core, weight, self.touch());
+        owner.seal(self).await?;
+        self.stats.update(|stats| {
+            stats.adoption_resumes += 1;
+            stats.adoption_rows += rows;
+            stats.adoption_bytes += bytes;
+        });
+        Ok(())
     }
 
     async fn resident_from(
@@ -676,7 +1051,12 @@ impl<F: Resident> Inner<F> {
             parts,
             tail,
             adopted,
+            raced,
         } = loaded;
+        assert!(
+            !raced,
+            "a raced adoption of {scope} is sealed aside, never served"
+        );
         let mut at = next;
         for (seq, row) in &tail {
             if *seq < at {
@@ -718,41 +1098,60 @@ impl<F: Resident> Inner<F> {
         Ok(owner)
     }
 
-    async fn adopted(
+    async fn adoption(
         &self,
         scope: &str,
         now: u64,
         foreign: Option<u64>,
-    ) -> Result<Loaded<F::State>, ScopeError> {
-        let fresh = Checkpointed::empty(now);
-        let (state, next, adopted) = match (self.fold.adopt(&self.logs.adopt, scope).await?, foreign) {
-            (None, None) => (self.fold.empty(), self.fold.first_row(), None),
+        checkpointed: Option<F::State>,
+    ) -> Result<Option<Loaded<F::State>>, ScopeError> {
+        let adopted = match checkpointed {
+            Some(state) => self.fold.resume(&self.logs.adopt, scope, state).await?,
+            None => self.fold.adopt(&self.logs.adopt, scope).await?,
+        };
+        let Adopted {
+            state,
+            next,
+            rows,
+            bytes,
+        } = match (adopted, foreign) {
+            (None, None) => return self.plain(scope, now).await.map(Some),
             (None, Some(seq)) => {
                 return Err(ScopeError::Store(StoreError::Backend(format!(
                     "row {seq} of {scope} past its checkpoint was written outside the scope, and its log adopts nothing"
                 ))));
             }
-            (
-                Some(Adopted {
-                    state,
-                    next,
-                    rows,
-                    bytes,
-                }),
-                _,
-            ) => {
-                assert!(next > 0, "an adopted history of {scope} ends past row 0");
-                (state, next, Some((rows, bytes)))
-            }
+            (Some(adopted), _) => adopted,
         };
-        let tail = self.logs.load.scan(scope, next, SCAN_END).await?;
-        Ok(Loaded {
+        assert!(next > 0, "an adopted history of {scope} ends past row 0");
+        let tail = self.logs.adopt.scan(scope, next, SCAN_END).await?;
+        let raced = tail.iter().any(|(_, row)| self.fold.foreign(row));
+        if raced && sim::mutated(Mutation::BackfillRereadsHistory) {
+            return Err(ScopeError::Unadopted);
+        }
+        Ok(Some(Loaded {
             state,
             next,
-            checkpointed: fresh,
+            checkpointed: Checkpointed::empty(now),
             parts: 0,
+            tail: if raced { Vec::new() } else { tail },
+            adopted: Some((rows, bytes)),
+            raced,
+        }))
+    }
+
+    async fn plain(&self, scope: &str, now: u64) -> Result<Loaded<F::State>, ScopeError> {
+        let next = self.fold.first_row();
+        let tail = self.logs.adopt.scan(scope, next, SCAN_END).await?;
+        let bytes: usize = tail.iter().map(|(_, row)| row.len()).sum();
+        Ok(Loaded {
+            state: self.fold.empty(),
+            next,
+            checkpointed: Checkpointed::empty(now),
+            parts: 0,
+            adopted: Some((tail.len() as u64, bytes as u64)),
             tail,
-            adopted,
+            raced: false,
         })
     }
 
@@ -830,11 +1229,49 @@ impl<F: Resident> Inner<F> {
                 .cloned()
                 .collect()
         });
+        let stops = sim::mutated(Mutation::ReleaseStopsAtDrain);
+        let mut dropped = 0;
         for owner in &owners {
-            self.drain(owner, Why::Release).await?;
+            let drained = if stops {
+                self.drain(owner, Why::Release).await.map(drop)
+            } else {
+                self.released(owner, part).await
+            };
+            match drained {
+                Ok(()) => {}
+                Err(error) if stops => return Err(error),
+                Err(_) => dropped += 1,
+            }
         }
+        self.unqueue(part);
         self.leases.release(part).await?;
-        self.stats.update(|stats| stats.releases += 1);
+        self.stats.update(|stats| {
+            stats.releases += 1;
+            stats.release_drops += dropped;
+        });
+        Ok(())
+    }
+
+    async fn released(&self, owner: &Arc<Owner<F>>, part: Partition) -> Result<(), ScopeError> {
+        let owner = match owner.life() {
+            Life::Serving | Life::Draining => Arc::clone(owner),
+            Life::Released { .. } => {
+                self.evicted(owner);
+                return Ok(());
+            }
+            Life::Lost => {
+                self.evicted(owner);
+                if self.leases.held(part) != Some(owner.epoch) {
+                    return Ok(());
+                }
+                self.load(&owner.scope, part, owner.epoch).await?
+            }
+        };
+        if let Err(error) = self.drain(&owner, Why::Release).await {
+            owner.lose();
+            self.evicted(&owner);
+            return Err(error);
+        }
         Ok(())
     }
 

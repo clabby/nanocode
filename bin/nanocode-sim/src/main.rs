@@ -1,9 +1,11 @@
 mod admission;
+mod admitbackfill;
 mod admitturns;
 mod agents;
 #[cfg(unix)]
 mod alloc;
 mod antigravitydurable;
+mod append;
 mod backendfacts;
 mod board;
 mod board_brief;
@@ -30,7 +32,11 @@ mod durable;
 mod egress;
 mod executor;
 mod facts;
+mod factscopes;
+mod factsreads;
 mod faults;
+mod flips;
+mod formats;
 mod gcunwind;
 mod gitremote;
 mod handauto;
@@ -44,28 +50,13 @@ mod httpserver;
 mod imports;
 mod inboxstress;
 mod interpdrop;
+mod kvlease;
 mod lease;
 mod live;
 mod log;
 mod longthread;
 mod machines;
 mod memory;
-mod kvlease;
-mod scope;
-mod threadlegacy;
-mod threadjournals;
-mod threadscope;
-mod threadsessions;
-mod threadholds;
-mod threadopens;
-mod threadstore;
-mod threadtail;
-mod threadturns;
-mod threadcompat;
-mod threadimport;
-mod threadover;
-mod threadstamps;
-mod threadwakes;
 mod migrated;
 mod model;
 mod mpp;
@@ -73,8 +64,6 @@ mod nestedmeta;
 mod network;
 mod onelog;
 mod onelogfacts;
-mod flips;
-mod formats;
 mod partitions;
 mod pgpool;
 mod plog;
@@ -83,32 +72,51 @@ mod repocache;
 mod requestclose;
 mod resident;
 mod rng;
-mod scans;
 mod scale;
+mod scans;
+mod scope;
 mod scripted;
 mod secrets;
 mod server;
 mod simulate;
 mod slog;
-mod append;
 mod socket;
+mod spawnburst;
 mod stall;
 mod steercarry;
 mod steerorder;
+mod steerread;
 mod store;
 mod streams;
 mod sync;
 mod tasks;
+mod threadcompat;
+mod threadholds;
+mod threadimport;
+mod threadjournals;
+mod threadlegacy;
+mod threadopens;
+mod threadover;
+mod threadscope;
+mod threadsessions;
+mod threadstamps;
+mod threadstore;
+mod threadtail;
+mod threadturns;
+mod threadwakes;
+mod threadwarm;
 mod tidy;
 mod tidy_formats;
-mod tidy_switches;
 mod tidy_meter;
 mod tidy_stamps;
+mod tidy_switches;
+mod tidy_wiring;
 mod turnlog;
 mod turns;
 mod wakes;
 mod websocket;
 mod whole;
+mod wiring;
 mod workload;
 mod workspacecrash;
 mod workspacefs;
@@ -120,8 +128,10 @@ mod world;
 use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 
 use crate::{
+    admission::{AdmissionMutation, AdmissionStats},
     agents::{AgentStats, AgentsMutation},
     antigravitydurable::{AntigravityMutation, AntigravityStats},
+    append::{AppendMutation, AppendStats},
     backendfacts::BackendFactsMutation,
     board::{BoardMutation, BoardStats},
     board_brief::{BriefMutation as BoardBriefMutation, BriefStats as BoardBriefStats},
@@ -135,25 +145,26 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     durable::{DurableMutation, DurableStats},
     facts::FactsMutation,
+    flips::{FlipsMutation, FlipsStats},
+    formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
     handauto::{HandAutoMutation, HandAutoStats},
     handrouter::{HandRouterMutation, HandRouterStats},
     hands::{HandsMutation, HandsStats},
+    heldawait::{HeldAwaitMutation, HeldAwaitStats},
     holds::{HoldsMutation, HoldsStats},
-    migrated::{MigratedMutation, MigratedStats},
-    kvlease::{KvLeaseMutation, KvLeaseStats},
-    scope::{ScopeMutation, ScopeStats},
-    threadscope::{ThreadScopeMutation, ThreadScopeStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
     imports::{ImportsMutation, ImportsStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
-    heldawait::{HeldAwaitMutation, HeldAwaitStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
+    kvlease::{KvLeaseMutation, KvLeaseStats},
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
     longthread::{LongThreadMutation, LongThreadStats},
+    memory::{MemoryMutation, MemoryStats},
+    migrated::{MigratedMutation, MigratedStats},
     model::Stats,
     mpp::{MppMutation, MppStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
@@ -161,22 +172,21 @@ use crate::{
     onelogfacts::{OneLogFactsMutation, OneLogFactsStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
-    admission::{AdmissionMutation, AdmissionStats},
-    flips::{FlipsMutation, FlipsStats},
-    formats::{FormatsMutation, FormatsStats},
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
+    scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
     simulate::{Options, run_seed},
     slog::{SlogMutation, SlogStats},
-    append::{AppendMutation, AppendStats},
+    spawnburst::{SpawnBurstArgs, SpawnBurstStats},
     steercarry::{CarryMutation, CarryStats},
     store::Mutation,
     streams::{StreamsMutation, StreamsStats},
     sync::{SyncMutation, SyncStats},
     tasks::{TasksMutation, TasksStats},
+    threadscope::{ThreadScopeMutation, ThreadScopeStats},
     turns::{Invariant, PolicyKind, TurnMutation, TurnOptions, TurnStats},
     wakes::{WakesMutation, WakesStats},
     websocket::{WebSocketMutation, WebSocketStats},
@@ -249,6 +259,7 @@ enum Scenario {
     Holds,
     Slog,
     Append,
+    SpawnBurst,
     OneLogFacts,
     Migrated,
     KvLease,
@@ -258,6 +269,7 @@ enum Scenario {
     Flips,
     Admission,
     Formats,
+    Memory,
 }
 
 struct Args {
@@ -324,6 +336,7 @@ struct Args {
     holds: HoldsMutation,
     slog: SlogMutation,
     append: AppendMutation,
+    spawn_burst: SpawnBurstArgs,
     one_log_facts: OneLogFactsMutation,
     migrated: MigratedMutation,
     kv_lease: KvLeaseMutation,
@@ -333,6 +346,7 @@ struct Args {
     flips: FlipsMutation,
     admission: AdmissionMutation,
     formats: FormatsMutation,
+    memory: MemoryMutation,
     #[cfg(unix)]
     alloc: alloc::AllocMutation,
     #[cfg(unix)]
@@ -347,7 +361,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -393,15 +407,17 @@ fn usage() -> ExitCode {
        holds: [--mutation {}]
        slog: [--mutation {}]
        append: [--mutation {}]
+       spawn_burst: [--mutation {}] [--invariant {}] [--known-red] [--wiring served|plain]
        one_log_facts: [--mutation {}]
        migrated: [--mutation {}]
        kv_lease: [--mutation {}]
        scope: [--mutation {}]
        thread_scope: [--mutation {}]
        pg_pool: [--mutation {}]
-       flips: [--mutation {}]
+       flips: [--mutation {}] [--wiring served|routed]
        admission: [--mutation {}]
        formats: [--mutation {}]
+       memory: [--mutation {}]
        --formats-corpus: write the format corpus and formats.txt",
         Mutation::names(),
         TurnMutation::names(),
@@ -450,6 +466,8 @@ fn usage() -> ExitCode {
         HoldsMutation::names(),
         SlogMutation::names(),
         AppendMutation::names(),
+        spawnburst::names(),
+        spawnburst::invariants(),
         OneLogFactsMutation::names(),
         MigratedMutation::names(),
         KvLeaseMutation::names(),
@@ -458,7 +476,8 @@ fn usage() -> ExitCode {
         PgPoolMutation::names(),
         FlipsMutation::names(),
         AdmissionMutation::names(),
-        FormatsMutation::names()
+        FormatsMutation::names(),
+        MemoryMutation::names()
     );
     ExitCode::from(2)
 }
@@ -555,6 +574,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut holds = HoldsMutation::None;
     let mut slog = SlogMutation::None;
     let mut append = AppendMutation::None;
+    let mut spawn_burst = SpawnBurstArgs::default();
     let mut one_log_facts = OneLogFactsMutation::None;
     let mut migrated = MigratedMutation::None;
     let mut kv_lease = KvLeaseMutation::None;
@@ -564,6 +584,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut flips = FlipsMutation::None;
     let mut admission = AdmissionMutation::NONE;
     let mut formats = FormatsMutation::None;
+    let mut memory = MemoryMutation::None;
     #[cfg(unix)]
     let mut capture = capture::CaptureMutation::None;
     #[cfg(target_os = "linux")]
@@ -580,6 +601,11 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),
             "--subagents-board" => boardagents::enable(),
+            "--wiring" => {
+                if !wiring::Wiring::force(rest.next()?) {
+                    return None;
+                }
+            }
             "--subagents-board-delayed" => boardagents::enable_delayed(),
             "--subagents-board-lagging" => boardagents::enable_lagging(),
             "--subagents-board-mutation" => {
@@ -588,6 +614,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 }
             }
             "--verbose" => options.verbose = true,
+            "--invariant" => spawn_burst.invariant = Some(spawnburst::invariant(rest.next()?)?),
+            "--known-red" => spawn_burst.known_red = true,
             "--load" => scale.load = ScaleLoad::parse(rest.next()?)?,
             "--nodes" => scale.nodes = scale::parse_nodes(rest.next()?)?,
             "--calm" => turns.calm = true,
@@ -676,8 +704,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "flips" => Scenario::Flips,
                     "admission" => Scenario::Admission,
                     "formats" => Scenario::Formats,
+                    "memory" => Scenario::Memory,
                     "slog" => Scenario::Slog,
                     "append" => Scenario::Append,
+                    "spawn_burst" => Scenario::SpawnBurst,
                     "one_log_facts" => Scenario::OneLogFacts,
                     "migrated" => Scenario::Migrated,
                     "kv_lease" => Scenario::KvLease,
@@ -704,6 +734,11 @@ fn parse_args(args: &[String]) -> Option<Args> {
             }
             _ => return None,
         }
+    }
+    match (scenario, wiring::Wiring::forced()) {
+        (Scenario::SpawnBurst, Some(wiring::Wiring::Routed))
+        | (Scenario::Flips, Some(wiring::Wiring::Plain)) => return None,
+        _ => {}
     }
     match (scenario, mutation) {
         (_, None) => {}
@@ -786,8 +821,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Flips, Some(name)) => flips = FlipsMutation::parse(name)?,
         (Scenario::Admission, Some(name)) => admission = AdmissionMutation::parse(name)?,
         (Scenario::Formats, Some(name)) => formats = FormatsMutation::parse(name)?,
+        (Scenario::Memory, Some(name)) => memory = MemoryMutation::parse(name)?,
         (Scenario::Slog, Some(name)) => slog = SlogMutation::parse(name)?,
         (Scenario::Append, Some(name)) => append = AppendMutation::parse(name)?,
+        (Scenario::SpawnBurst, Some(name)) => spawn_burst.mutation = spawnburst::parse(name)?,
         (Scenario::OneLogFacts, Some(name)) => {
             one_log_facts = OneLogFactsMutation::parse(name)?;
         }
@@ -879,6 +916,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         holds,
         slog,
         append,
+        spawn_burst,
         one_log_facts,
         migrated,
         kv_lease,
@@ -888,6 +926,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         flips,
         admission,
         formats,
+        memory,
         #[cfg(unix)]
         alloc,
         #[cfg(unix)]
@@ -1068,11 +1107,17 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::Formats {
         return formats::replay(seed, args.formats);
     }
+    if args.scenario == Scenario::Memory {
+        return memory::replay(seed, args.memory);
+    }
     if args.scenario == Scenario::Slog {
         return slog::replay(seed, args.slog);
     }
     if args.scenario == Scenario::Append {
         return append::replay(seed, args.append);
+    }
+    if args.scenario == Scenario::SpawnBurst {
+        return spawnburst::replay(seed, args.spawn_burst);
     }
     if args.scenario == Scenario::OneLogFacts {
         return onelogfacts::replay(seed, args.one_log_facts);
@@ -1473,6 +1518,7 @@ fn mutations() -> ExitCode {
     add("holds", HoldsMutation::names());
     add("slog", SlogMutation::names());
     add("append", AppendMutation::names());
+    add("spawn_burst", spawnburst::names());
     add("one_log_facts", OneLogFactsMutation::names());
     add("migrated", MigratedMutation::names());
     add("kv_lease", KvLeaseMutation::names());
@@ -1482,6 +1528,7 @@ fn mutations() -> ExitCode {
     add("flips", FlipsMutation::names());
     add("admission", AdmissionMutation::names());
     add("formats", FormatsMutation::names());
+    add("memory", MemoryMutation::names());
     #[cfg(unix)]
     {
         add("alloc", alloc::AllocMutation::names());
@@ -1567,6 +1614,7 @@ struct Totals {
     holds_totals: HoldsStats,
     slog_totals: SlogStats,
     append_totals: AppendStats,
+    spawn_burst_totals: SpawnBurstStats,
     one_log_facts_totals: OneLogFactsStats,
     migrated_totals: MigratedStats,
     kv_lease_totals: KvLeaseStats,
@@ -1576,6 +1624,7 @@ struct Totals {
     flips_totals: FlipsStats,
     admission_totals: AdmissionStats,
     formats_totals: FormatsStats,
+    memory_totals: MemoryStats,
     #[cfg(unix)]
     capture_totals: capture::CaptureStats,
     #[cfg(target_os = "linux")]
@@ -1641,6 +1690,7 @@ impl Totals {
         self.holds_totals.add(&other.holds_totals);
         self.slog_totals.add(&other.slog_totals);
         self.append_totals.add(&other.append_totals);
+        self.spawn_burst_totals.add(&other.spawn_burst_totals);
         self.one_log_facts_totals.add(&other.one_log_facts_totals);
         self.migrated_totals.add(&other.migrated_totals);
         self.kv_lease_totals.add(&other.kv_lease_totals);
@@ -1650,6 +1700,7 @@ impl Totals {
         self.flips_totals.add(&other.flips_totals);
         self.admission_totals.add(&other.admission_totals);
         self.formats_totals.add(&other.formats_totals);
+        self.memory_totals.add(&other.memory_totals);
         #[cfg(unix)]
         self.capture_totals.add(&other.capture_totals);
         #[cfg(target_os = "linux")]
@@ -2050,6 +2101,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.formats_totals,
         ),
+        Scenario::Memory => memory::judge(
+            seed,
+            args.memory,
+            args.twice,
+            args.options.verbose,
+            &mut totals.memory_totals,
+        ),
         Scenario::Slog => slog::judge(
             seed,
             args.slog,
@@ -2063,6 +2121,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.append_totals,
+        ),
+        Scenario::SpawnBurst => spawnburst::judge(
+            seed,
+            args.spawn_burst,
+            args.twice,
+            args.options.verbose,
+            &mut totals.spawn_burst_totals,
         ),
         Scenario::OneLogFacts => onelogfacts::judge(
             seed,
@@ -2221,6 +2286,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--memory") {
         return memory::main(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("--warm") {
+        return threadwarm::main(&args[1..]);
+    }
     if args == ["--formats-corpus"] {
         return formats::write_corpus();
     }
@@ -2301,8 +2369,10 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Flips && args.flips != FlipsMutation::None)
         || (args.scenario == Scenario::Admission && args.admission != AdmissionMutation::NONE)
         || (args.scenario == Scenario::Formats && args.formats != FormatsMutation::None)
+        || (args.scenario == Scenario::Memory && args.memory != MemoryMutation::None)
         || (args.scenario == Scenario::Slog && args.slog != SlogMutation::None)
         || (args.scenario == Scenario::Append && args.append != AppendMutation::None)
+        || (args.scenario == Scenario::SpawnBurst && spawnburst::mutated(args.spawn_burst))
         || (args.scenario == Scenario::OneLogFacts
             && args.one_log_facts != OneLogFactsMutation::None)
         || alloc_experiment(&args);
@@ -2319,9 +2389,10 @@ fn main() -> ExitCode {
                 | Scenario::Controlplane
                 | Scenario::GcUnwind
                 | Scenario::InterpDrop
+                | Scenario::Memory
         ) {
-        // Mutations flip process-wide switches, the executor and alloc scenarios measure the
-        // process itself, and runtime drives the whole runtime, whose ID counters are
+        // Mutations flip process-wide switches, the executor, alloc and memory scenarios measure
+        // the process itself, and runtime drives the whole runtime, whose ID counters are
         // process-wide and shift its schedules when seeds share a process, so those runs keep
         // to one seed at a time. Controlplane prints a SCORE line with wall-clock rates from
         // inside each seed, so it keeps one too. Python's collector is process-wide and a
@@ -2403,6 +2474,7 @@ fn main() -> ExitCode {
         holds_totals,
         slog_totals,
         append_totals,
+        spawn_burst_totals,
         one_log_facts_totals,
         migrated_totals,
         kv_lease_totals,
@@ -2412,6 +2484,7 @@ fn main() -> ExitCode {
         flips_totals,
         admission_totals,
         formats_totals,
+        memory_totals,
         #[cfg(unix)]
         capture_totals,
         #[cfg(target_os = "linux")]
@@ -2883,6 +2956,16 @@ fn main() -> ExitCode {
             &slog_totals,
         );
     }
+    if args.scenario == Scenario::SpawnBurst {
+        return spawnburst::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.spawn_burst,
+            &spawn_burst_totals,
+        );
+    }
     if args.scenario == Scenario::Append {
         return append::report(
             &args.seeds,
@@ -2941,6 +3024,16 @@ fn main() -> ExitCode {
             args.twice,
             args.formats,
             &formats_totals,
+        );
+    }
+    if args.scenario == Scenario::Memory {
+        return memory::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.memory,
+            &memory_totals,
         );
     }
     if args.scenario == Scenario::Executor {

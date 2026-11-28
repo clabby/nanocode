@@ -239,10 +239,20 @@ pub const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";
 pub const LEAVE_ALTERNATE_SCREEN: &str = "\x1b[?1049l";
 pub const ENABLE_BRACKETED_PASTE: &str = "\x1b[?2004h";
 pub const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
+pub const ENABLE_FOCUS_REPORTING: &str = "\x1b[?1004h";
+pub const DISABLE_FOCUS_REPORTING: &str = "\x1b[?1004l";
+pub const PUSH_WINDOW_TITLE: &str = "\x1b[22;2t";
+pub const POP_WINDOW_TITLE: &str = "\x1b[23;2t";
 pub const ENABLE_MOUSE_CAPTURE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
 pub const DISABLE_MOUSE_CAPTURE: &str = "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 pub const PUSH_DISAMBIGUATE_ESCAPE_CODES: &str = "\x1b[>1u";
 pub const POP_KEYBOARD_ENHANCEMENT_FLAGS: &str = "\x1b[<1u";
+pub const ENABLE_COLOR_SCHEME_UPDATES: &str = "\x1b[?2031h";
+pub const DISABLE_COLOR_SCHEME_UPDATES: &str = "\x1b[?2031l";
+pub const QUERY_BACKGROUND_COLOR: &str = "\x1b]11;?\x1b\\";
+pub const QUERY_COLOR_SCHEME: &str = "\x1b[?996n";
+pub const QUERY_PROGRAM_STATUS: &str = "\x1b]7501;?\x1b\\";
+pub const CLEAR_PROGRAM_STATUS: &str = "\x1b]7501;state=clear\x1b\\";
 pub const HIDE_CURSOR: &str = "\x1b[?25l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
 pub const CLEAR_LINE: &str = "\x1b[2K";
@@ -253,6 +263,130 @@ const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const BASE64_PADDING: u8 = b'=';
 const SEXTET_MASK: u32 = 0b11_1111;
+
+const PROGRAM_STATUS_TITLE_BYTES: usize = 192;
+
+pub(crate) fn program_status(
+    bytes: &mut Vec<u8>,
+    app: &str,
+    status: super::ProgramStatus,
+    title: Option<&str>,
+) {
+    use super::{Blocker, ProgramStatus};
+    assert!(
+        (1..=32).contains(&app.len())
+            && app
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte)),
+        "a program status app is 1 to 32 of [A-Za-z0-9_.+-]"
+    );
+    let state = match status {
+        ProgramStatus::Idle => "idle",
+        ProgramStatus::Working => "working",
+        ProgramStatus::Done => "done",
+        ProgramStatus::Blocked(Blocker::Auth) => "blocked:kind=auth",
+        ProgramStatus::Error => "error",
+    };
+    write!(bytes, "\x1b]7501;state={state}:app={app}").expect("writing to a Vec cannot fail");
+    if let Some(title) = reportable_title(title) {
+        let mut encoded = String::from(":title=");
+        nanocode_sys::base64::STANDARD.encode_string(title, &mut encoded);
+        bytes.extend_from_slice(encoded.as_bytes());
+    }
+    bytes.extend_from_slice(b"\x1b\\");
+}
+
+fn reportable_title(title: Option<&str>) -> Option<&str> {
+    title.filter(|title| {
+        !title.is_empty()
+            && title.len() <= PROGRAM_STATUS_TITLE_BYTES
+            && !title.chars().any(char::is_control)
+    })
+}
+
+pub(crate) fn notification(
+    bytes: &mut Vec<u8>,
+    alert: super::Alert,
+    app: &str,
+    status: super::ProgramStatus,
+    title: Option<&str>,
+) {
+    use super::{Alert, Blocker, ProgramStatus};
+    let state = match status {
+        ProgramStatus::Idle | ProgramStatus::Working => return,
+        ProgramStatus::Done => "Finished",
+        ProgramStatus::Error => "Failed",
+        ProgramStatus::Blocked(Blocker::Auth) => "Needs sign-in",
+    };
+    let body = match reportable_title(title) {
+        Some(title) => format!("{state}: {title}"),
+        None => state.to_owned(),
+    };
+    match alert {
+        Alert::Osc9 => write!(bytes, "\x1b]9;{app}: {body}\x07"),
+        Alert::Osc777 => write!(bytes, "\x1b]777;notify;{app};{body}\x07"),
+        Alert::Bell => write!(bytes, "\x07"),
+    }
+    .expect("writing to a Vec cannot fail");
+}
+
+const PROGRAM_RESUME_BYTES: usize = 2048;
+const PROGRAM_RESUME_ARGUMENTS: usize = 64;
+
+pub(crate) fn program_resume(
+    bytes: &mut Vec<u8>,
+    token: &str,
+    pid: u32,
+    time: u64,
+    resume: super::ProgramResume<'_>,
+) {
+    let reportable = |text: &str| !text.chars().any(char::is_control);
+    let command = match resume {
+        super::ProgramResume::Command { argv, cwd }
+            if argv.len() <= PROGRAM_RESUME_ARGUMENTS
+                && argv
+                    .first()
+                    .is_some_and(|program| !program.is_empty() && !program.starts_with('-'))
+                && argv.iter().all(|argument| reportable(argument))
+                && cwd.starts_with('/')
+                && reportable(cwd) =>
+        {
+            let mut command = String::from(":argv=");
+            for (index, argument) in argv.iter().enumerate() {
+                if index > 0 {
+                    command.push(',');
+                }
+                nanocode_sys::base64::STANDARD.encode_string(argument, &mut command);
+            }
+            command.push_str(":cwd=");
+            nanocode_sys::base64::STANDARD.encode_string(cwd, &mut command);
+            Some(command)
+        }
+        _ => None,
+    };
+    let start = bytes.len();
+    if let Some(command) = &command {
+        resume_report(bytes, token, pid, time, command);
+        if bytes.len() - start <= PROGRAM_RESUME_BYTES {
+            return;
+        }
+        bytes.truncate(start);
+    }
+    resume_report(bytes, token, pid, time, ":clear=1");
+}
+
+fn resume_report(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, keys: &str) {
+    let body = format!("pid={pid}:time={time}{keys}");
+    let mut hash = nanocode_digest::Sha256::new();
+    hash.update(body.as_bytes());
+    hash.update(b":");
+    hash.update(token.as_bytes());
+    write!(bytes, "\x1b]7577;{body}:mac=").expect("writing to a Vec cannot fail");
+    for byte in hash.finalize() {
+        write!(bytes, "{byte:02x}").expect("writing to a Vec cannot fail");
+    }
+    bytes.extend_from_slice(b"\x1b\\");
+}
 
 pub(crate) fn copy_to_clipboard(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(b"\x1b]52;c;");

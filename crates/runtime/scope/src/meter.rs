@@ -310,9 +310,8 @@ impl Meter {
         match class {
             Class::History => self.admission.admitted(call).await,
             Class::Legacy if self.serving() => self.admission.admitted(call).await,
-            Class::Legacy | Class::Load | Class::Append | Class::Checkpoint | Class::Adopt => {
-                call.await
-            }
+            Class::Adopt => self.admission.backfilled(call).await,
+            Class::Legacy | Class::Load | Class::Append | Class::Checkpoint => call.await,
         }
     }
 
@@ -341,6 +340,10 @@ impl LogHost for View {
 
     fn read_capacity(&self) -> u32 {
         self.meter.host.read_capacity()
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.meter.host.row_bytes_max()
     }
 
     fn scan<'a>(

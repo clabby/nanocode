@@ -1,4 +1,11 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_sync::FutureExt;
@@ -8,6 +15,7 @@ use crate::{Compaction, Extension, LogHost, Rider, ScopeRows, StoredCheckpoint, 
 pub(crate) struct Bounded {
     pub(crate) host: Arc<dyn LogHost>,
     pub(crate) within: Duration,
+    pub(crate) answered: Arc<AtomicU64>,
 }
 
 pub(crate) fn own(host: &dyn LogHost) -> Option<Duration> {
@@ -18,12 +26,34 @@ pub(crate) fn own(host: &dyn LogHost) -> Option<Duration> {
 }
 
 pub(crate) fn bounded(raw: &Arc<dyn LogHost>, within: Option<Duration>) -> Arc<dyn LogHost> {
+    counted(raw, within, &Arc::default())
+}
+
+pub(crate) fn counted(
+    raw: &Arc<dyn LogHost>,
+    within: Option<Duration>,
+    answered: &Arc<AtomicU64>,
+) -> Arc<dyn LogHost> {
     match within {
         Some(within) => Arc::new(Bounded {
             host: Arc::clone(raw),
             within,
+            answered: Arc::clone(answered),
         }),
         None => Arc::clone(raw),
+    }
+}
+
+impl Bounded {
+    async fn timed<T>(
+        &self,
+        call: &'static str,
+        scope: &str,
+        future: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let answer = within(self.within, call, scope, future).await;
+        self.answered.fetch_add(1, Ordering::AcqRel);
+        answer
     }
 }
 
@@ -61,18 +91,17 @@ impl LogHost for Bounded {
         self.host.read_capacity()
     }
 
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.host.row_bytes_max()
+    }
+
     fn scan<'a>(
         &'a self,
         scope: &'a str,
         from: u64,
         to: u64,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
-        Box::pin(within(
-            self.within,
-            "scan",
-            scope,
-            self.host.scan(scope, from, to),
-        ))
+        Box::pin(self.timed("scan", scope, self.host.scan(scope, from, to)))
     }
 
     fn scans<'a>(
@@ -80,7 +109,7 @@ impl LogHost for Bounded {
         scans: &'a [(&'a str, u64)],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
         let scope = scans.first().map_or("", |(scope, _)| *scope);
-        Box::pin(within(self.within, "scans", scope, self.host.scans(scans)))
+        Box::pin(self.timed("scans", scope, self.host.scans(scans)))
     }
 
     fn scan_ranges<'a>(
@@ -88,19 +117,14 @@ impl LogHost for Bounded {
         scope: &'a str,
         ranges: &'a [std::ops::Range<u64>],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
-        Box::pin(within(
-            self.within,
-            "scan_ranges",
-            scope,
-            self.host.scan_ranges(scope, ranges),
-        ))
+        Box::pin(self.timed("scan_ranges", scope, self.host.scan_ranges(scope, ranges)))
     }
 
     fn load<'a>(
         &'a self,
         scope: &'a str,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
-        Box::pin(within(self.within, "load", scope, self.host.load(scope)))
+        Box::pin(self.timed("load", scope, self.host.load(scope)))
     }
 
     fn append<'a>(
@@ -108,12 +132,7 @@ impl LogHost for Bounded {
         scope: &'a str,
         rows: &'a [(u64, String)],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(within(
-            self.within,
-            "append",
-            scope,
-            self.host.append(scope, rows),
-        ))
+        Box::pin(self.timed("append", scope, self.host.append(scope, rows)))
     }
 
     fn append_compacting<'a>(
@@ -122,8 +141,7 @@ impl LogHost for Bounded {
         rows: &'a [(u64, String)],
         compaction: Compaction<'a>,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(within(
-            self.within,
+        Box::pin(self.timed(
             "append",
             scope,
             self.host.append_compacting(scope, rows, compaction),
@@ -136,7 +154,7 @@ impl LogHost for Bounded {
         extension: Extension<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
         let extending = self.host.extend(scope, extension)?;
-        Some(Box::pin(within(self.within, "extend", scope, extending)))
+        Some(Box::pin(self.timed("extend", scope, extending)))
     }
 
     fn carry<'a>(
@@ -146,7 +164,7 @@ impl LogHost for Bounded {
         rider: Rider<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
         let carrying = self.host.carry(scope, write, rider)?;
-        Some(Box::pin(within(self.within, "append", scope, carrying)))
+        Some(Box::pin(self.timed("append", scope, carrying)))
     }
 
     fn checkpoint<'a>(
@@ -154,7 +172,7 @@ impl LogHost for Bounded {
         scope: &'a str,
     ) -> Option<StoreFuture<'a, Result<Option<StoredCheckpoint>, StoreError>>> {
         let reading = self.host.checkpoint(scope)?;
-        Some(Box::pin(within(self.within, "checkpoint", scope, reading)))
+        Some(Box::pin(self.timed("checkpoint", scope, reading)))
     }
 
     fn save_checkpoint<'a>(
@@ -163,11 +181,6 @@ impl LogHost for Bounded {
         checkpoint: &'a StoredCheckpoint,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
         let saving = self.host.save_checkpoint(scope, checkpoint)?;
-        Some(Box::pin(within(
-            self.within,
-            "checkpoint save",
-            scope,
-            saving,
-        )))
+        Some(Box::pin(self.timed("checkpoint save", scope, saving)))
     }
 }

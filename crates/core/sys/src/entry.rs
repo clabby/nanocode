@@ -8,6 +8,8 @@ use std::{
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static ARGUMENTS: AtomicPtr<*const libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
 
+pub const VERSION_ARGUMENTS: &[&CStr] = &[c"--version", c"-V"];
+
 pub fn only_argument_in(candidates: &[&CStr]) -> bool {
     let arguments = ARGUMENTS.load(Ordering::Acquire);
     COUNT.load(Ordering::Acquire) == 2
@@ -46,47 +48,33 @@ pub fn prepare(count: libc::c_int, arguments: *const *const libc::c_char) {
     }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
-    unsafe { libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut()) };
+}
+
+pub fn first_argument_is(candidate: &CStr) -> bool {
+    let arguments = ARGUMENTS.load(Ordering::Acquire);
+    COUNT.load(Ordering::Acquire) >= 2 && unsafe { CStr::from_ptr(*arguments.add(1)) } == candidate
+}
+
+pub fn split_read_only_segments() {
+    if !only_argument_in(VERSION_ARGUMENTS) {
+        unsafe { libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut()) };
+    }
+}
+
+pub fn split_read_only_segments_in_background() {
+    if std::thread::Builder::new()
+        .name("nanocode-split".to_owned())
+        .spawn(split_read_only_segments)
+        .is_err()
+    {
+        split_read_only_segments();
+    }
 }
 
 const SPLIT_PAGES: usize = 3;
 
-const FAULT_AROUND_BYTES: usize = 65536;
-
 pub fn release_file_pages() {
     unsafe { libc::dl_iterate_phdr(Some(release_object), std::ptr::null_mut()) };
-}
-
-fn split_mapped_windows(first: usize, end: usize, page: usize) {
-    use std::os::unix::fs::FileExt;
-    let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
-        return;
-    };
-    let start = first / page;
-    let pages = (end - first) / page;
-    let mut entries = vec![0u8; pages * 8];
-    if pagemap
-        .read_exact_at(&mut entries, (start * 8) as u64)
-        .is_err()
-    {
-        return;
-    }
-    let window = FAULT_AROUND_BYTES / page;
-    let mut base = start / window * window;
-    while base < start + pages {
-        let pages_in_window = base.max(start)..(base + window).min(start + pages);
-        if pages_in_window
-            .clone()
-            .any(|index| entries[(index - start) * 8 + 7] & 0x80 != 0)
-        {
-            for index in pages_in_window.filter(|index| index % 2 == 0) {
-                unsafe {
-                    libc::madvise((index * page) as *mut libc::c_void, page, libc::MADV_RANDOM)
-                };
-            }
-        }
-        base += window;
-    }
 }
 
 unsafe extern "C" fn release_object(
@@ -95,8 +83,7 @@ unsafe extern "C" fn release_object(
     _: *mut libc::c_void,
 ) -> libc::c_int {
     unsafe {
-        each_read_only_range(info, |first, end, page| {
-            split_mapped_windows(first, end, page);
+        each_read_only_range(info, |first, end, _| {
             libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_DONTNEED);
         })
     };

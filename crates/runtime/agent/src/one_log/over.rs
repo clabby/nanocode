@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode_scope::ScopeError;
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, SingleFlight};
 use nanocode_tool_host::{
     ToolOutput,
     code_mode::CellJournalSink,
@@ -32,6 +32,9 @@ use crate::{
     },
 };
 
+mod children;
+mod routed;
+
 type Answered = Option<(TurnRecord, Option<LoggedEvent>)>;
 
 pub enum ServedStore {
@@ -45,12 +48,14 @@ pub struct OneLogOver {
     policy: Policy,
     binding: Arc<ThreadBinding>,
     serving: Atom<Serving>,
+    switching: SingleFlight<Result<Serving, StoreError>>,
     store: ThreadStore,
     journals: ThreadJournals,
     effects: Arc<Atom<Effects>>,
     index: Atom<Option<Arc<dyn WakeRider>>>,
     durable: AtomicBool,
     deferred: AtomicBool,
+    kids: children::Kids,
     this: Weak<Self>,
 }
 
@@ -65,6 +70,18 @@ struct Old {
     log: Arc<OneLog>,
     resident: Option<Arc<Bound>>,
     uncertain: Vec<String>,
+    adopting: bool,
+}
+
+impl Old {
+    fn adopting(&self, adopting: bool) -> Self {
+        Self {
+            log: Arc::clone(&self.log),
+            resident: self.resident.clone(),
+            uncertain: self.uncertain.clone(),
+            adopting,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -158,13 +175,17 @@ fn legacy_read(thread: &str) -> StoreError {
 }
 
 async fn handed_over(log: &OneLog) -> Result<(), StoreError> {
+    let handed = Arc::clone(&log.handed);
     log.log
-        .write_within(|writing| {
+        .write_within(move |writing| {
             Box::pin(async move {
                 if writing.buffered() > 0 {
                     writing.commit(Point::Progress).await?;
                 } else {
                     writing.unride();
+                }
+                if !sim::mutated(sim::Mutation::HandedOverWrites) {
+                    handed.store(true, Ordering::Release);
                 }
                 Ok::<_, StoreError>(())
             })
@@ -205,6 +226,24 @@ async fn held(logs: &ThreadLogs, thread: &str) -> Result<(), StoreError> {
     unclaimed(logs, thread).await
 }
 
+async fn unadopted(
+    logs: &ThreadLogs,
+    thread: &str,
+    policy: &Policy,
+    effects: &Arc<Atom<Effects>>,
+    adopting: bool,
+) -> Result<Old, StoreError> {
+    held(logs, thread).await?;
+    let log = legacy::writer(logs, thread, policy, effects).await?;
+    let uncertain = log.uncertain_holds().await;
+    Ok(Old {
+        log,
+        resident: None,
+        uncertain,
+        adopting,
+    })
+}
+
 impl OneLog {
     pub async fn over(
         logs: Arc<ThreadLogs>,
@@ -216,19 +255,21 @@ impl OneLog {
             if sim::mutated(sim::Mutation::LegacyOpenClaims) {
                 drop(logs.reach(thread).await.map_err(refused)?);
             }
-            held(&logs, thread).await?;
-            let log = legacy::writer(&logs, thread, policy, &effects).await?;
-            let uncertain = log.uncertain_holds().await;
-            let old = Old {
-                log,
-                resident: None,
-                uncertain,
-            };
+            let old = unadopted(&logs, thread, policy, &effects, false).await?;
             (None, Serving::Legacy(Arc::new(old)))
         } else {
-            let log = Arc::new(logs.reach(thread).await.map_err(refused)?);
-            let bound = bound(Arc::clone(&log), thread, policy, &effects)?;
-            (Some(log), Serving::Resident(Arc::new(bound)))
+            match logs.reach(thread).await {
+                Ok(log) => {
+                    let log = Arc::new(log);
+                    let bound = bound(Arc::clone(&log), thread, policy, &effects)?;
+                    (Some(log), Serving::Resident(Arc::new(bound)))
+                }
+                Err(ScopeError::Unadopted) => {
+                    let old = unadopted(&logs, thread, policy, &effects, true).await?;
+                    (None, Serving::Legacy(Arc::new(old)))
+                }
+                Err(error) => return Err(refused(error)),
+            }
         };
         let binding = Arc::new(ThreadBinding::new(Arc::clone(&logs), thread, log));
         let store = ThreadStore::rebinding(Arc::clone(&binding));
@@ -239,12 +280,14 @@ impl OneLog {
             policy: policy.clone(),
             binding,
             serving: Atom::new(serving),
+            switching: SingleFlight::default(),
             store,
             journals,
             effects,
             index: Atom::new(None),
             durable: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
+            kids: children::Kids::default(),
             this: Weak::clone(this),
         }))
     }
@@ -301,6 +344,14 @@ impl OneLogOver {
         self.serving.read(Clone::clone)
     }
 
+    #[must_use]
+    pub fn legacy(&self) -> Option<Arc<OneLog>> {
+        match self.current() {
+            Serving::Legacy(old) => Some(Arc::clone(&old.log)),
+            Serving::Resident(_) => None,
+        }
+    }
+
     fn settled(&self, stale: &Serving, fresh: Serving) -> Serving {
         self.serving.update(|serving| {
             if serving.same(stale) {
@@ -320,7 +371,48 @@ impl OneLogOver {
             .await?;
         }
         let serving = self.current();
-        let fresh = match (&serving, self.logs.path(&self.thread)) {
+        if sim::mutated(sim::Mutation::OverReopensLegacyWriter)
+            && let Serving::Legacy(old) = &serving
+            && self.logs.path(&self.thread) == ThreadPath::Legacy
+        {
+            let mut reopened = old.adopting(old.adopting);
+            reopened.log =
+                legacy::writer(&self.logs, &self.thread, &self.policy, &self.effects).await?;
+            return Ok(Serving::Legacy(Arc::new(reopened)));
+        }
+        if self.serves(&serving) {
+            return Ok(serving);
+        }
+        self.switching.run(|| self.switched()).await
+    }
+
+    fn serves(&self, serving: &Serving) -> bool {
+        match (serving, self.logs.path(&self.thread)) {
+            (Serving::Legacy(old), ThreadPath::Legacy) => !old.adopting,
+            (Serving::Resident(bound), ThreadPath::Resident) => self
+                .binding
+                .log()
+                .is_some_and(|log| Arc::ptr_eq(&bound.log, &log)),
+            (Serving::Legacy(old), ThreadPath::Resident) => {
+                old.adopting
+                    && (self.logs.scopes().adopting(&self.thread)
+                        || sim::mutated(sim::Mutation::AdoptedServesLegacy))
+            }
+            (Serving::Resident(_), ThreadPath::Legacy) => false,
+        }
+    }
+
+    async fn switched(&self) -> Result<Serving, StoreError> {
+        let serving = self.current();
+        let path = self.logs.path(&self.thread);
+        let flipped = match &serving {
+            Serving::Legacy(old) if old.adopting => path == ThreadPath::Legacy,
+            serving => serving.path() != path,
+        };
+        let fresh = match (&serving, path) {
+            (Serving::Legacy(old), ThreadPath::Legacy) if old.adopting => {
+                Serving::Legacy(Arc::new(old.adopting(false)))
+            }
             (Serving::Legacy(_), ThreadPath::Legacy) => return Ok(serving),
             (Serving::Resident(bound), ThreadPath::Resident) => match self.binding.log() {
                 Some(log) if Arc::ptr_eq(&bound.log, &log) => return Ok(serving),
@@ -330,11 +422,26 @@ impl OneLogOver {
             (Serving::Resident(bound), ThreadPath::Legacy) => {
                 Serving::Legacy(self.old(Some(bound)).await?)
             }
-            (Serving::Legacy(old), ThreadPath::Resident) => {
-                Serving::Resident(self.adopted(old).await?)
+            (Serving::Legacy(old), ThreadPath::Resident)
+                if old.adopting
+                    && (self.logs.scopes().adopting(&self.thread)
+                        || sim::mutated(sim::Mutation::AdoptedServesLegacy)) =>
+            {
+                return Ok(serving);
             }
+            (Serving::Legacy(old), ThreadPath::Resident) => match self.adopted(old).await {
+                Ok(Some(bound)) => Serving::Resident(bound),
+                Ok(None) => {
+                    old.log.handed.store(false, Ordering::Release);
+                    Serving::Legacy(Arc::new(old.adopting(true)))
+                }
+                Err(error) => {
+                    old.log.handed.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            },
         };
-        if fresh.path() != serving.path() {
+        if flipped {
             self.logs.flipped();
         }
         Ok(self.settled(&serving, fresh))
@@ -374,30 +481,68 @@ impl OneLogOver {
             log,
             resident: resident.cloned(),
             uncertain,
+            adopting: false,
         }))
     }
 
-    async fn adopted(&self, old: &Old) -> Result<Arc<Bound>, StoreError> {
+    async fn missed(&self, log: &ThreadLog) -> Result<bool, StoreError> {
+        let Some(next) = log.next() else {
+            return Ok(false);
+        };
+        if sim::mutated(sim::Mutation::SwitchMissesTail) {
+            return Ok(false);
+        }
+        let past = self
+            .logs
+            .scopes()
+            .legacy()
+            .scan(&self.thread, next, SCAN_END)
+            .await?;
+        assert!(
+            past.iter().all(|(seq, _)| *seq >= next),
+            "a scan of {} from row {next} answers no row below it",
+            self.thread
+        );
+        Ok(!past.is_empty())
+    }
+
+    async fn caught_up(&self, log: Arc<ThreadLog>) -> Result<Option<Arc<ThreadLog>>, StoreError> {
+        if !self.missed(&log).await? {
+            return Ok(Some(log));
+        }
+        unclaimed(&self.logs, &self.thread).await?;
+        match self.binding.rebound(Some(&log)).await {
+            Ok(log) => Ok(Some(log)),
+            Err(ScopeError::Unadopted) => Ok(None),
+            Err(error) => Err(refused(error)),
+        }
+    }
+
+    async fn adopted(&self, old: &Old) -> Result<Option<Arc<Bound>>, StoreError> {
         handed_over(&old.log).await?;
         let stale = old.resident.as_ref().map(|bound| &bound.log);
         let log = match self.binding.log() {
             Some(log) if !log.retired() && !stale.is_some_and(|stale| Arc::ptr_eq(&log, stale)) => {
                 log
             }
-            current => self
-                .binding
-                .rebound(current.as_ref())
-                .await
-                .map_err(refused)?,
+            current => match self.binding.rebound(current.as_ref()).await {
+                Ok(log) => log,
+                Err(ScopeError::Unadopted) => return Ok(None),
+                Err(error) => return Err(refused(error)),
+            },
         };
+        let Some(log) = self.caught_up(log).await? else {
+            return Ok(None);
+        };
+        self.store.owning(old.log.owner_tokens());
         let Some(resident) = &old.resident else {
             let bound = Arc::new(bound(log, &self.thread, &self.policy, &self.effects)?);
             if let Some(index) = self.index.read(Clone::clone) {
                 bound.wakes.index_wakes(index).await?;
             }
-            return Ok(bound);
+            return Ok(Some(bound));
         };
-        self.bind(resident, log).await
+        self.bind(resident, log).await.map(Some)
     }
 
     async fn again(&self, stale: &Serving) -> Result<Serving, StoreError> {
@@ -441,6 +586,9 @@ impl OneLogOver {
     {
         let serving = self.fresh().await.map_err(E::of)?;
         match command(serving.clone()).await {
+            Err(_) if matches!(&serving, Serving::Legacy(old) if old.log.handed()) => {
+                command(self.fresh().await.map_err(E::of)?).await
+            }
             Err(error) if error.lost() && !sim::mutated(sim::Mutation::LostUnretried) => {
                 let serving = self.again(&serving).await.map_err(E::of)?;
                 command(serving).await
@@ -634,6 +782,10 @@ impl OneLogOver {
     }
 
     pub async fn states(&self) -> Result<Box<dyn StateStore>, StoreError> {
+        if !sim::mutated(sim::Mutation::ServedHandlesPinned) {
+            self.fresh().await?;
+            return Ok(Box::new(routed::Routed(self.this())));
+        }
         Ok(match self.served_store().await? {
             ServedStore::Resident(store) => Box::new(store),
             ServedStore::Legacy(store) => Box::new(store),
@@ -657,6 +809,10 @@ impl OneLogOver {
     }
 
     pub async fn sink(&self) -> Result<Arc<dyn CellJournalSink>, StoreError> {
+        if !sim::mutated(sim::Mutation::ServedHandlesPinned) {
+            self.fresh().await?;
+            return Ok(Arc::new(routed::RoutedSink(self.this())));
+        }
         Ok(match self.fresh().await? {
             Serving::Resident(_) => self.journals.sink(),
             Serving::Legacy(old) => old.log.sink(),
@@ -739,7 +895,7 @@ impl OneLogOver {
 
     #[must_use]
     pub fn gate(&self) -> Arc<dyn EffectGate> {
-        self.this()
+        Arc::new(children::FacadeGate(self.this()))
     }
 
     #[must_use]

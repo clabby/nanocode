@@ -203,6 +203,16 @@ impl OpenAiAuth {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn managed_api_key(source: Arc<dyn OpenAiAuthSource>) -> Self {
+        Self {
+            mode: OpenAiAuthMode::ApiKey,
+            source,
+            gateway_managed: false,
+        }
+    }
+
     #[must_use]
     pub fn gateway_managed() -> Self {
         Self {

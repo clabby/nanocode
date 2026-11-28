@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use crate::one_log::legacy::{claim, open};
 
@@ -37,10 +37,26 @@ pub enum Mutation {
     LegacyOpenClaims,
     CacheDueIgnoresBlob,
     ClaimSkipsRow,
+    AdoptionKeepsHistory,
+    AdoptedServesLegacy,
+    ReplacedFoldKept,
+    SwitchMissesTail,
+    HandedOverWrites,
+    ServedHandlesPinned,
+    AdoptionReadsHistory,
+    OverReopensLegacyWriter,
+    ClaimIgnoresSeal,
+    ChildOnParentLog,
+    SpawnBatchSplit,
+    UnroutedSpawnsOwn,
+    MixedChildRouted,
+    ChildSnapshotsEveryRow,
+    FacadeOnlyChildScope,
+    CellReopenReadsHistory,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 33] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -69,6 +85,11 @@ impl Mutation {
         Self::OpenPerRequest,
         Self::ResidentDropsBlob,
         Self::CacheDueIgnoresBlob,
+        Self::AdoptionKeepsHistory,
+        Self::ReplacedFoldKept,
+        Self::AdoptionReadsHistory,
+        Self::ChildSnapshotsEveryRow,
+        Self::CellReopenReadsHistory,
     ];
 
     #[must_use]
@@ -106,6 +127,22 @@ impl Mutation {
             Self::LegacyOpenClaims => "legacy_open_claims",
             Self::CacheDueIgnoresBlob => "cache_due_ignores_blob",
             Self::ClaimSkipsRow => "claim_skips_row",
+            Self::AdoptionKeepsHistory => "adoption_keeps_history",
+            Self::AdoptedServesLegacy => "adopted_serves_legacy",
+            Self::ReplacedFoldKept => "replaced_fold_kept",
+            Self::SwitchMissesTail => "switch_misses_tail",
+            Self::HandedOverWrites => "handed_over_writes",
+            Self::ServedHandlesPinned => "served_handles_pinned",
+            Self::AdoptionReadsHistory => "adoption_reads_history",
+            Self::OverReopensLegacyWriter => "over_reopens_legacy_writer",
+            Self::ClaimIgnoresSeal => "claim_ignores_seal",
+            Self::ChildOnParentLog => "child_on_parent_log",
+            Self::SpawnBatchSplit => "spawn_batch_split",
+            Self::ChildSnapshotsEveryRow => "child_snapshots_every_row",
+            Self::UnroutedSpawnsOwn => "unrouted_spawns_own",
+            Self::MixedChildRouted => "mixed_child_routed",
+            Self::FacadeOnlyChildScope => "facade_only_child_scope",
+            Self::CellReopenReadsHistory => "cell_reopen_reads_history",
         }
     }
 
@@ -118,6 +155,33 @@ impl Mutation {
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+static SEALED_CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+pub async fn claimed(log: &crate::one_log::OneLog) -> Result<(), crate::durability::StoreError> {
+    crate::one_log::legacy::claimed(log).await
+}
+
+pub async fn record_child(
+    log: &crate::one_log::OneLog,
+    state: &str,
+) -> Result<(), crate::durability::StoreError> {
+    crate::one_log::legacy::recorded_child(log, state).await
+}
+
+pub async fn held(log: &crate::one_log::OneLog, held: std::time::Duration) {
+    crate::one_log::legacy::held(log, held).await;
+}
+
+pub(crate) fn claim_landed(sealed: bool) {
+    if sealed {
+        SEALED_CLAIMS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[must_use]
+pub fn sealed_claims() -> u64 {
+    SEALED_CLAIMS.load(Ordering::SeqCst)
+}
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);

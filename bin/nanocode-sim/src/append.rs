@@ -20,6 +20,8 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod queue;
+
 const COMMITS: Range<u64> = 1..8;
 const LOST_MAX: u64 = 5;
 const VALUE_BYTES: Range<u64> = 8..3_000;
@@ -58,15 +60,27 @@ pub enum AppendMutation {
     ConflictSkipsReadBack,
     AbandonRunningJob,
     OwnRowFences,
+    GroupCommitOff,
+    QueueDeadlineFixed,
+    QueueRunsDropped,
+    QueuedUntyped,
+    QueueDepthUncounted,
+    SettleReloadsLog,
 }
 
 impl AppendMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 11] = [
         Self::None,
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
         Self::AbandonRunningJob,
         Self::OwnRowFences,
+        Self::GroupCommitOff,
+        Self::QueueDeadlineFixed,
+        Self::QueueRunsDropped,
+        Self::QueuedUntyped,
+        Self::QueueDepthUncounted,
+        Self::SettleReloadsLog,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -82,6 +96,12 @@ impl AppendMutation {
             Self::ConflictSkipsReadBack => "conflict_skips_read_back",
             Self::AbandonRunningJob => "abandon_running_job",
             Self::OwnRowFences => "own_row_fences",
+            Self::GroupCommitOff => "group_commit_off",
+            Self::QueueDeadlineFixed => "queue_deadline_fixed",
+            Self::QueueRunsDropped => "queue_runs_dropped",
+            Self::QueuedUntyped => "queued_untyped",
+            Self::QueueDepthUncounted => "queue_depth_uncounted",
+            Self::SettleReloadsLog => "settle_reloads_log",
         }
     }
 
@@ -100,6 +120,12 @@ impl AppendMutation {
             Self::ConflictSkipsReadBack => Rule::ConflictSkipsReadBack,
             Self::AbandonRunningJob => Rule::AbandonRunningJob,
             Self::OwnRowFences => Rule::OwnRowFences,
+            Self::GroupCommitOff => Rule::GroupCommitOff,
+            Self::QueueDeadlineFixed => Rule::QueueDeadlineFixed,
+            Self::QueueRunsDropped => Rule::QueueRunsDropped,
+            Self::QueuedUntyped => Rule::QueuedUntyped,
+            Self::QueueDepthUncounted => Rule::QueueDepthUncounted,
+            Self::SettleReloadsLog => Rule::SettleReloadsLog,
         }
     }
 }
@@ -118,6 +144,10 @@ pub struct AppendStats {
     pub refused_conflicts: u64,
     pub abandoned_in_flight: u64,
     pub multi_row_appends: u64,
+    pub grouped_appends: u64,
+    pub queued_refusals: u64,
+    pub settles: u64,
+    pub settle_rows_read: u64,
 }
 
 impl AppendStats {
@@ -134,6 +164,10 @@ impl AppendStats {
         self.refused_conflicts += other.refused_conflicts;
         self.abandoned_in_flight += other.abandoned_in_flight;
         self.multi_row_appends += other.multi_row_appends;
+        self.grouped_appends += other.grouped_appends;
+        self.queued_refusals += other.queued_refusals;
+        self.settles += other.settles;
+        self.settle_rows_read += other.settle_rows_read;
     }
 }
 
@@ -174,8 +208,17 @@ struct Database {
     appends: u64,
     landed_unanswered: u64,
     multi_row_appends: u64,
+    delay: Option<Duration>,
     duplicates: u64,
     conflicts: u64,
+    loads: u64,
+    scanned: Option<Scanned>,
+}
+
+#[derive(Clone, Copy)]
+struct Scanned {
+    from: u64,
+    rows: u64,
 }
 
 fn unknown() -> StoreError {
@@ -276,13 +319,19 @@ impl Database {
         let scope = param(statement, 0);
         if statement.sql.contains(SCAN_BOUND) {
             let (from, to) = (number(param(statement, 1)), number(param(statement, 2)));
-            return Ok(scope_rows(&self.rows, scope, from, to));
+            let rows = scope_rows(&self.rows, scope, from, to);
+            if let Some(scanned) = &mut self.scanned {
+                scanned.from = scanned.from.min(from);
+                scanned.rows += rows.len() as u64;
+            }
+            return Ok(rows);
         }
         assert!(
             statement.sql.contains(LOAD_SNAPSHOT),
             "the append model reads only scans and loads, not {}",
             statement.sql
         );
+        self.loads += 1;
         let from = self
             .rows
             .range((scope.to_owned(), 0)..=(scope.to_owned(), u64::MAX))
@@ -433,14 +482,20 @@ impl Sql for Model {
         _operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        let (answer, pause) = self.database.update(|database| {
+        let (answer, pause, delay) = self.database.update(|database| {
             let inserts = statements
                 .iter()
                 .filter(|statement| statement.sql.starts_with(LOG_INSERT))
                 .count();
             let pause = inserts > 0 && std::mem::take(&mut database.pause_next);
-            (database.run(statements), pause)
+            (database.run(statements), pause, database.delay)
         });
+        if let Some(delay) = delay {
+            return Box::pin(async move {
+                nanocode_platform::sleep(delay).await;
+                answer
+            });
+        }
         let mut paused = pause;
         let mut answer = Some(answer);
         Box::pin(std::future::poll_fn(move |context| {
@@ -617,6 +672,40 @@ impl World {
         Err(format!("{key} made no attempt"))
     }
 
+    fn watch_reads(&self) -> u64 {
+        self.model.database.update(|database| {
+            database.scanned = Some(Scanned {
+                from: u64::MAX,
+                rows: 0,
+            });
+            database.loads
+        })
+    }
+
+    fn settle_reads(&mut self, key: &str, expected: u64, loads: u64) -> Result<(), String> {
+        let (now, scanned) = self
+            .model
+            .database
+            .update(|database| (database.loads, database.scanned.take()));
+        let Some(scanned) = scanned else {
+            return Err(format!("the reads of {key}'s retries went unwatched"));
+        };
+        self.stats.settle_rows_read += scanned.rows;
+        if now != loads {
+            return Err(format!(
+                "settling {key} loaded the whole scope {} times instead of reading back its own rows",
+                now - loads
+            ));
+        }
+        if scanned.from < expected {
+            return Err(format!(
+                "settling {key} read from seq {}, below seq {expected} its first attempt wrote",
+                scanned.from
+            ));
+        }
+        Ok(())
+    }
+
     fn store_clean(&self, key: &str) -> Result<(), String> {
         let (duplicates, conflicts) = self
             .model
@@ -649,7 +738,11 @@ impl World {
             self.stats.answers_lost += lost;
             self.faults(&Self::plan(rng, lost));
             let expected = self.next_seq(scope);
+            let loads = self.watch_reads();
+            let settles = log.stats().await.settles;
             let (answer, changed) = self.retried(rng, &log, &key, lost).await?;
+            self.stats.settles += log.stats().await.settles - settles;
+            self.settle_reads(&key, expected, loads)?;
             self.faults(&VecDeque::new());
             self.stats.commits += 1;
             let Ok(seq) = answer else {
@@ -867,6 +960,7 @@ struct Outcome {
 
 async fn world(
     model: &Arc<Model>,
+    clock: &Arc<Clock>,
     row_limit: Option<usize>,
     rng: &mut Rng,
 ) -> (Option<String>, AppendStats) {
@@ -887,7 +981,10 @@ async fn world(
     };
     let wrong = match world.lost_answers(rng).await {
         Ok(()) => match world.abandoned_in_flight(rng).await {
-            Ok(()) => world.conflicting(rng).await.err(),
+            Ok(()) => match world.conflicting(rng).await {
+                Ok(()) => world.queue(clock, rng).await.err(),
+                Err(wrong) => Some(wrong),
+            },
             Err(wrong) => Some(wrong),
         },
         Err(wrong) => Some(wrong),
@@ -903,10 +1000,10 @@ async fn world(
 
 fn run_seed(seed: u64, mutation: AppendMutation) -> Outcome {
     let time = Clock::new();
-    crate::host::entered(seed, &time, || seeded(seed, mutation))
+    crate::host::entered(seed, &time, || seeded(seed, &time, mutation))
 }
 
-fn seeded(seed: u64, mutation: AppendMutation) -> Outcome {
+fn seeded(seed: u64, clock: &Arc<Clock>, mutation: AppendMutation) -> Outcome {
     let mut rng = Rng::derive(seed, "append");
     let row_limit = rng.chance(ROW_LIMIT_PPM).then_some(ROW_LIMIT_BYTES);
     let stamped = rng.chance(STAMPED_PPM);
@@ -918,7 +1015,7 @@ fn seeded(seed: u64, mutation: AppendMutation) -> Outcome {
     });
     log_sim::mutate(mutation.rule());
     log_sim::force(stamped.then_some(Format::Stamped));
-    let (wrong, mut stats) = block_on(world(&model, row_limit, &mut rng));
+    let (wrong, mut stats) = block_on(world(&model, clock, row_limit, &mut rng));
     log_sim::force(None);
     log_sim::mutate(Rule::None);
     stats.stamped_seeds += u64::from(stamped);

@@ -23,10 +23,17 @@ pub enum Mutation {
     ColdLoadDuplicated,
     RoutesPastExpiry,
     LegacyAdmittedIdle,
+    ChainInStoreOrder,
+    AdoptInRequest,
+    BackfillTakesServingLanes,
+    ReleaseStopsAtDrain,
+    BackfillRereadsHistory,
+    BackfillIgnoresServingLoad,
+    BackfillStopsAtBudget,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::CheckpointIndexesOnly,
         Self::ReadThroughWriter,
         Self::PublishBeforeCommit,
@@ -42,13 +49,19 @@ impl Mutation {
         Self::RiderSplit,
         Self::MeterSkipsWriterTask,
         Self::RoutesPastExpiry,
+        Self::ChainInStoreOrder,
+        Self::ReleaseStopsAtDrain,
+        Self::BackfillRereadsHistory,
+        Self::BackfillStopsAtBudget,
     ];
 
-    pub const ADMISSION: [Self; 4] = [
+    pub const ADMISSION: [Self; 6] = [
         Self::AdmissionUnbounded,
         Self::ColdLoadDuplicated,
         Self::MeterSkipsWriterTask,
         Self::LegacyAdmittedIdle,
+        Self::BackfillTakesServingLanes,
+        Self::BackfillIgnoresServingLoad,
     ];
 
     #[must_use]
@@ -74,6 +87,13 @@ impl Mutation {
             Self::ColdLoadDuplicated => "cold_load_duplicated",
             Self::RoutesPastExpiry => "routes_past_expiry",
             Self::LegacyAdmittedIdle => "legacy_admitted_idle",
+            Self::ChainInStoreOrder => "chain_in_store_order",
+            Self::AdoptInRequest => "adopt_in_request",
+            Self::BackfillTakesServingLanes => "backfill_takes_serving_lanes",
+            Self::ReleaseStopsAtDrain => "release_stops_at_drain",
+            Self::BackfillRereadsHistory => "backfill_rereads_history",
+            Self::BackfillIgnoresServingLoad => "backfill_ignores_serving_load",
+            Self::BackfillStopsAtBudget => "backfill_stops_at_budget",
         }
     }
 

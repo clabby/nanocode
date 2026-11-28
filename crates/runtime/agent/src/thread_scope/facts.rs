@@ -310,6 +310,10 @@ impl FactSink for Sink<'_> {
         })
     }
 
+    fn put_interned(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
+        self.put_blob(digest, json)
+    }
+
     fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError> {
         let state = match fact {
             Fact::Marker(Marker::Blob { .. }) => None,
@@ -341,6 +345,8 @@ impl FactSink for Sink<'_> {
         let mut appended = Vec::new();
         if self.staged.state().blob_body(&blob).is_none() {
             self.put_blob(&blob, &value)?;
+        }
+        if !self.staged.state().blob_known(&blob) {
             let marker: StoredFact = Fact::Marker(Marker::Blob {
                 digest: blob,
                 bytes,
