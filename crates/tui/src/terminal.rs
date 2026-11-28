@@ -32,6 +32,7 @@ pub use device::{Tty, disable_raw_mode, enable_raw_mode, raw_mode_enabled, size,
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODES: AtomicU8 = AtomicU8::new(0);
 static PANIC_HOOK: Once = Once::new();
+pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
 
 const MOUSE: u8 = 1;
 const KEYBOARD: u8 = 2;
@@ -42,6 +43,7 @@ pub struct TerminalOptions {
     pub mouse_capture: bool,
     pub keyboard_enhancement: bool,
     pub alternate_screen: bool,
+    pub notifications: Notifications,
 }
 
 impl Default for TerminalOptions {
@@ -50,8 +52,19 @@ impl Default for TerminalOptions {
             mouse_capture: true,
             keyboard_enhancement: true,
             alternate_screen: true,
+            notifications: Notifications::Auto,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Notifications {
+    #[default]
+    Auto,
+    Osc9,
+    Osc777,
+    Bell,
+    Off,
 }
 
 pub struct Canvas<'a> {
@@ -100,6 +113,26 @@ pub struct FrameStats {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgramStatus {
+    Idle,
+    Working,
+    Done,
+    Blocked(Blocker),
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blocker {
+    Auth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ProgramResume<'a> {
+    Command { argv: &'a [String], cwd: &'a str },
+    Clear,
+}
+
 #[derive(Debug)]
 pub enum SelectionEvent {
     Ignored,
@@ -125,6 +158,10 @@ pub struct TerminalSession {
     selection: Option<Selection>,
     changed: Vec<usize>,
     scrollback: Vec<Line<'static>>,
+    status: Option<(ProgramStatus, Option<String>)>,
+    attention: ProgramStatus,
+    focused: bool,
+    window_title: Option<String>,
 }
 
 impl TerminalSession {
@@ -160,6 +197,10 @@ impl TerminalSession {
             selection: None,
             changed: Vec::new(),
             scrollback: Vec::new(),
+            status: None,
+            attention: ProgramStatus::Idle,
+            focused: true,
+            window_title: None,
         })
     }
 
@@ -479,6 +520,76 @@ impl TerminalSession {
         execute(&mut self.output, &bytes)
     }
 
+    pub fn report_status(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
+        if !PROGRAM_STATUS.load(Ordering::Acquire)
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|(reported, shown)| *reported == status && shown.as_deref() == title)
+        {
+            return Ok(());
+        }
+        self.status = Some((status, title.map(str::to_owned)));
+        let mut bytes = Vec::new();
+        ansi::program_status(&mut bytes, app, status, title);
+        execute(&mut self.output, &bytes)
+    }
+
+    pub fn set_window_title(&mut self, title: &str) -> io::Result<()> {
+        if title.is_empty()
+            || title.chars().any(char::is_control)
+            || self.window_title.as_deref() == Some(title)
+        {
+            return Ok(());
+        }
+        self.window_title = Some(title.to_owned());
+        execute(&mut self.output, format!("\x1b]2;{title}\x07").as_bytes())
+    }
+
+    pub const fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    pub fn notify(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.attention, status);
+        if previous == status
+            || self.focused
+            || matches!(status, ProgramStatus::Idle | ProgramStatus::Working)
+        {
+            return Ok(());
+        }
+        let alert = match self.options.notifications {
+            Notifications::Off => return Ok(()),
+            Notifications::Auto => auto_alert(),
+            Notifications::Osc9 => Alert::Osc9,
+            Notifications::Osc777 => Alert::Osc777,
+            Notifications::Bell => Alert::Bell,
+        };
+        let mut bytes = Vec::new();
+        ansi::notification(&mut bytes, alert, app, status, title);
+        execute(&mut self.output, &bytes)
+    }
+
+    pub fn report_resume(&mut self, token: &str, resume: ProgramResume<'_>) -> io::Result<()> {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let mut bytes = Vec::new();
+        ansi::program_resume(&mut bytes, token, std::process::id(), time, resume);
+        execute(&mut self.output, &bytes)
+    }
+
     #[must_use]
     pub const fn mouse_capture(&self) -> bool {
         self.options.mouse_capture
@@ -695,6 +806,28 @@ fn execute(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     output.flush()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Alert {
+    Osc9,
+    Osc777,
+    Bell,
+}
+
+fn auto_alert() -> Alert {
+    let variable = |name| std::env::var(name).unwrap_or_default();
+    let program = variable("TERM_PROGRAM");
+    let term = variable("TERM");
+    if PROGRAM_STATUS.load(Ordering::Acquire) || program == "ghostty" || term == "xterm-ghostty" {
+        Alert::Osc777
+    } else if ["iTerm.app", "WezTerm", "WarpTerminal"].contains(&program.as_str())
+        || term == "xterm-kitty"
+    {
+        Alert::Osc9
+    } else {
+        Alert::Bell
+    }
+}
+
 fn no_color() -> bool {
     static NO_COLOR: OnceLock<bool> = OnceLock::new();
     *NO_COLOR.get_or_init(|| std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()))
@@ -783,7 +916,18 @@ fn activate(output: &mut impl Write, options: TerminalOptions) -> io::Result<()>
         modes |= ALTERNATE;
     }
     output.write_all(ansi::ENABLE_BRACKETED_PASTE.as_bytes())?;
+    output.write_all(ansi::ENABLE_FOCUS_REPORTING.as_bytes())?;
+    output.write_all(ansi::PUSH_WINDOW_TITLE.as_bytes())?;
     output.write_all(ansi::HIDE_CURSOR.as_bytes())?;
+    #[cfg(unix)]
+    for sequence in [
+        ansi::ENABLE_COLOR_SCHEME_UPDATES,
+        ansi::QUERY_BACKGROUND_COLOR,
+        ansi::QUERY_COLOR_SCHEME,
+        ansi::QUERY_PROGRAM_STATUS,
+    ] {
+        output.write_all(sequence.as_bytes())?;
+    }
     if options.mouse_capture {
         output.write_all(ansi::ENABLE_MOUSE_CAPTURE.as_bytes())?;
         modes |= MOUSE;
@@ -808,7 +952,17 @@ fn restore(output: &mut impl Write) {
     if modes & MOUSE != 0 {
         bytes.extend_from_slice(ansi::DISABLE_MOUSE_CAPTURE.as_bytes());
     }
-    for sequence in [ansi::END_SYNCHRONIZED_UPDATE, ansi::DISABLE_BRACKETED_PASTE] {
+    #[cfg(unix)]
+    bytes.extend_from_slice(ansi::DISABLE_COLOR_SCHEME_UPDATES.as_bytes());
+    if PROGRAM_STATUS.load(Ordering::Acquire) {
+        bytes.extend_from_slice(ansi::CLEAR_PROGRAM_STATUS.as_bytes());
+    }
+    for sequence in [
+        ansi::END_SYNCHRONIZED_UPDATE,
+        ansi::DISABLE_BRACKETED_PASTE,
+        ansi::DISABLE_FOCUS_REPORTING,
+        ansi::POP_WINDOW_TITLE,
+    ] {
         bytes.extend_from_slice(sequence.as_bytes());
     }
     if modes & ALTERNATE != 0 {

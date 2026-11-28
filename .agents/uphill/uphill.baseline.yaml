@@ -74,70 +74,68 @@ cpu:
 requests:
   request-bytes:
     "*": { target: 45740B }
-    claude: { baseline: 37355B, target: 38.1kB }
-    codex: { baseline: 44841B, target: 45740B }
+    claude: { baseline: 37798B, target: 38.1kB }
+    codex: { baseline: 43916B }
   request-section-bytes:
     "*": { target: 45020B }
     claude/messages: { baseline: 61B, target: 62B }
     claude/system: { baseline: 5834B, target: 5951B }
-    claude/tools: { baseline: 30944B, target: 31560B }
-    codex/input: { baseline: 44140B, target: 45020B }
+    claude/tools: { baseline: 31387B, target: 31560B }
+    codex/input: { baseline: 43215B }
     codex/instructions: { baseline: 0B, target: 1B }
     codex/tools: { baseline: 0B, target: 1B }
   turn2-added-bytes:
     "*": { target: 2363B }
     claude: { baseline: 135B, target: 138B }
-    codex: { baseline: 2317B, target: 2363B }
+    codex: { baseline: 286B }
   cached-prefix:
     "*": { target: 97.6 }
-    claude: { baseline: 99.6, target: 97.6 }
-    codex: { baseline: 95, target: 93.1 }
+    claude: { baseline: 99.6 }
+    codex: { baseline: 99.3, target: 93.1 }
   requests-per-turn:
     "*": { target: 1.02 }
-    claude: { baseline: 1, target: 1.02 }
-    codex: { baseline: 1, target: 1.02 }
+    claude: { baseline: 1 }
+    codex: { baseline: 1 }
   session-bytes-per-turn:
     "*": { target: 10740B }
     claude: { target: 7408B }
-    codex: { target: 10740B }
   session-bytes-first-turn:
     "*": { target: 59580B }
     claude: { target: 49520B }
-    codex: { target: 59580B }
 
 size:
   section-size:
     "*": { target: 41140kB }
-    ".bss": { baseline: 10148B, target: 10350B }
-    ".data": { baseline: 69584B, target: 70980B }
-    ".data.rel.ro": { baseline: 6610104B, target: 6742kB }
-    ".eh_frame": { baseline: 6542888B, target: 6674kB }
-    ".eh_frame_hdr": { baseline: 1027308B, target: 1048kB }
-    ".gcc_except_table": { baseline: 4818236B, target: 4915kB }
-    ".rodata": { baseline: 17658660B, target: 18010kB }
-    ".text": { baseline: 40329304B, target: 41140kB }
+    ".bss": { baseline: 10188B, target: 10350B }
+    ".data": { baseline: 69712B, target: 70980B }
+    ".data.rel.ro": { baseline: 2388024B, target: 6742kB }
+    ".eh_frame": { baseline: 6939512B, target: 6674kB }
+    ".eh_frame_hdr": { baseline: 1083572B, target: 1048kB }
+    ".gcc_except_table": { baseline: 5567968B, target: 4915kB }
+    ".rodata": { baseline: 19686924B, target: 18010kB }
+    ".text": { baseline: 43230152B }
   download-size:
-    "*": { target: 35130kB }
-    gzip: { baseline: 34441797B, target: 35130kB }
-    xz: { baseline: 23202040B, target: 23670kB }
+    "*": { target: 33080kB }
+    gzip: { baseline: 32177881B }
+    xz: { baseline: 21770168B, target: 22260kB }
   crate-size:
     "*": { target: 7712kB }
-    alloc: { baseline: 4198957B, target: 4283kB }
-    core: { baseline: 7560528B, target: 7712kB }
-    djs_core: { baseline: 3131270B, target: 3194kB }
-    nanocode_backend_claude: { baseline: 1408128B, target: 1436kB }
-    nanocode_backend_codex: { baseline: 1049438B, target: 1070kB }
-    nanocode_cli: { baseline: 884459B, target: 902.1kB }
-    nanocode_mpp: { baseline: 739967B, target: 754.8kB }
-    nanocode_subagents: { baseline: 769161B, target: 784.5kB }
-    nanocode_sync: { baseline: 1342960B, target: 1370kB }
-    nanocode_sys: { baseline: 1250537B, target: 1276kB }
+    alloc: { baseline: 4336041B, target: 4283kB }
+    core: { baseline: 8234003B }
+    djs_core: { baseline: 3211523B, target: 3194kB }
+    nanocode_backend_claude: { baseline: 1486182B, target: 1436kB }
+    nanocode_backend_codex: { baseline: 1083737B, target: 1070kB }
+    nanocode_cli: { baseline: 1007765B, target: 902.1kB }
+    nanocode_mpp: { baseline: 731919B, target: 754.8kB }
+    nanocode_subagents: { baseline: 811135B, target: 784.5kB }
+    nanocode_sync: { baseline: 1476715B, target: 1370kB }
+    nanocode_sys: { baseline: 1359422B, target: 1276kB }
     psh_engine: { baseline: 1472679B, target: 1502kB }
     psh_utils: { baseline: 3016876B, target: 3077kB }
-    serde: { baseline: 869542B, target: 886.9kB }
-    serde_json: { baseline: 2688944B, target: 2743kB }
-    std: { baseline: 740068B, target: 754.9kB }
-  dependencies: { baseline: 99, target: 101 }
+    serde: { baseline: 875909B, target: 886.9kB }
+    serde_json: { baseline: 2934534B, target: 2743kB }
+    std: { baseline: 760588B, target: 754.9kB }
+  dependencies: { baseline: 100, target: 101 }
   duplicate-dependencies: { baseline: 0, target: 1 }
 
 memory:
@@ -232,3 +230,6 @@ build:
     nanocode-sys: { target: 33.9s }
   clippy-warnings: { baseline: 28, target: 1 }
   unsafe-blocks: { baseline: 1842, target: 1879 }
+
+correctness:
+  assertion-density: { target: 2 }

@@ -230,6 +230,8 @@ default_table='
 1 board_shards_pinned_short_lease pass --scenario board_shards --seed 156486433204944099
 1 board_shards_pinned_checkpoint_host pass --scenario board_shards --seed 42004
 1 canary_rate_limit_counts_attempt canary:100 --scenario board_sync --mutation rate_limit_counts_attempt
+1 canary_split_drops_break canary:20 --scenario board_sync --mutation split_drops_break
+1 canary_split_ignores_message_limit canary:20 --scenario board_sync --mutation split_ignores_message_limit
 1 board_shards_pinned_lapse_budget pass --scenario board_shards --seed 1795200002000022054
 4 board_steer pass --scenario board_steer
 2 board_steer_twice pass --scenario board_steer --twice
@@ -246,6 +248,11 @@ default_table='
 1 canary_board_eviction_differs_by_replica canary:50 --scenario board --mutation eviction_differs_by_replica
 1 canary_board_events_uncapped canary:50 --scenario board --mutation events_uncapped
 1 canary_board_gone_unbounded canary:50 --scenario board --mutation gone_unbounded
+1 canary_board_text_limit_ignored canary:20 --scenario board --mutation text_limit_ignored
+1 canary_board_text_limit_unmanaged canary:20 --scenario board --mutation text_limit_unmanaged
+1 canary_board_text_limit_off_by_one canary:20 --scenario board --mutation text_limit_off_by_one
+1 canary_board_text_limit_stuck canary:20 --scenario board --mutation text_limit_stuck
+1 canary_board_row_bound_ignored canary:20 --scenario board --mutation row_bound_ignored
 1 canary_board_steer_by_claim_follows canary:40 --scenario board_steer --mutation steer_by_claim_follows
 1 canary_board_steer_to_terminal canary:40 --scenario board_steer --mutation steer_to_terminal
 1 canary_board_finish_ignores_steers canary:40 --scenario board_steer --mutation finish_ignores_steers
@@ -260,6 +267,7 @@ default_table='
 1 canary_steer_carry_codex_fact_dropped canary:20 --scenario steer_carry --mutation codex_fact_dropped
 1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
+1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held
@@ -275,12 +283,17 @@ default_table='
 1 canary_antigravity_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_origin_missing
 1 canary_antigravity_compaction_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_origin_missing
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
+1 canary_antigravity_abandon_keeps_fold canary:8 --scenario antigravity_durable --mutation antigravity_abandon_keeps_fold
 1 canary_antigravity_xhigh_as_high canary:8 --scenario antigravity_durable --mutation antigravity_xhigh_as_high
 1 canary_antigravity_harness_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_harness_defaults_high
 1 canary_antigravity_gemini4_offers_none canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_offers_none
 1 canary_antigravity_gemini4_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_defaults_high
 1 canary_antigravity_fact_sync_skipped canary:8 --scenario antigravity_durable --mutation antigravity_fact_sync_skipped
 1 canary_antigravity_steer_joins_responses canary:8 --scenario antigravity_durable --mutation antigravity_steer_joins_responses
+1 canary_antigravity_direct_tools_ignored canary:8 --scenario antigravity_durable --mutation antigravity_direct_tools_ignored
+1 canary_antigravity_nested_steps_forgotten canary:8 --scenario antigravity_durable --mutation antigravity_nested_steps_forgotten
+1 canary_antigravity_nested_result_unparented canary:8 --scenario antigravity_durable --mutation antigravity_nested_result_unparented
+1 canary_antigravity_steps_unreserved canary:8 --scenario antigravity_durable --mutation antigravity_steps_unreserved
 4 inbox_stress pass --scenario inbox_stress
 2 inbox_stress_twice pass --scenario inbox_stress --twice
 1 canary_inbox_stress_cancel_skips_steer_guard canary:8 --scenario inbox_stress --mutation cancel_skips_steer_guard
@@ -298,6 +311,7 @@ default_table='
 1 canary_dispatcher_retire_keeps_claims canary:40 --scenario dispatcher --mutation dispatcher_retire_keeps_claims
 1 canary_dispatcher_sleeps_through_idle canary:40 --scenario dispatcher --mutation dispatcher_sleeps_through_idle
 1 canary_dispatcher_sleeps_after_acting canary:40 --scenario dispatcher --mutation dispatcher_sleeps_after_acting
+1 canary_dispatcher_sleeps_after_brief_block canary:100 --scenario dispatcher --mutation dispatcher_sleeps_after_brief_block
 1 canary_dispatcher_never_reaps canary:40 --scenario dispatcher --mutation dispatcher_never_reaps
 4 board_shards pass --scenario board_shards
 2 board_shards_twice pass --scenario board_shards --twice
@@ -360,6 +374,8 @@ default_table='
 1 canary_agents_restore_shares_claim canary:40 --scenario agents --mutation restore_shares_claim
 1 canary_agents_scope_jobs_stop_inline canary:40 --scenario agents --mutation scope_jobs_stop_inline
 1 canary_agents_scope_locks_kept canary:40 --scenario agents --mutation scope_locks_kept
+1 canary_agents_restore_failure_cached canary:40 --scenario agents --mutation restore_failure_cached
+1 canary_agents_capacity_untyped canary:40 --scenario agents --mutation capacity_untyped
 1 canary_agents_board_pool_forgets_intent canary:40 --scenario agents --subagents-board --mutation pool_forgets_intent
 4 agents_subagents_board_delayed pass --scenario agents --subagents-board-delayed
 4 agents_subagents_board_lagging pass --scenario agents --subagents-board-lagging
@@ -435,9 +451,49 @@ default_table='
 1 canary_append_conflict_skips_read_back canary:32 --scenario append --mutation conflict_skips_read_back
 1 canary_append_abandon_running_job canary:32 --scenario append --mutation abandon_running_job
 1 canary_append_own_row_fences canary:32 --scenario append --mutation own_row_fences
+1 canary_append_group_commit_off canary:8 --scenario append --mutation group_commit_off
+1 canary_append_queue_deadline_fixed canary:8 --scenario append --mutation queue_deadline_fixed
+1 canary_append_queue_runs_dropped canary:8 --scenario append --mutation queue_runs_dropped
+1 canary_append_queued_untyped canary:8 --scenario append --mutation queued_untyped
+1 canary_append_queue_depth_uncounted canary:8 --scenario append --mutation queue_depth_uncounted
+1 canary_append_settle_reloads_log canary:8 --scenario append --mutation settle_reloads_log
+8 spawn_burst_no_duplicate_children pass --scenario spawn_burst --invariant no_duplicate_children
+4 spawn_burst_children_report pass --scenario spawn_burst --invariant children_report
+4 spawn_burst_resume_bounded pass --scenario spawn_burst --invariant resume_bounded
+4 spawn_burst_fenced_during_work pass --scenario spawn_burst --invariant fenced_during_work
+2 spawn_burst_twice pass --scenario spawn_burst --invariant no_duplicate_children --twice
+1 spawn_burst_pinned_crash_replay pass --scenario spawn_burst --invariant no_duplicate_children --seed 4
+1 spawn_burst_pinned_poison_resume pass --scenario spawn_burst --invariant resume_bounded --seed 4
+1 canary_spawn_burst_child_never_answers canary:32 --scenario spawn_burst --mutation child_never_answers --invariant children_report
+1 canary_spawn_burst_replay_respawns canary:64 --scenario spawn_burst --mutation replay_respawns --invariant no_duplicate_children
+1 canary_spawn_burst_spawned_twice canary:32 --scenario spawn_burst --mutation spawned_twice --invariant no_duplicate_children
+1 canary_spawn_burst_interrupted_reruns canary:64 --scenario spawn_burst --mutation interrupted_reruns --invariant resume_bounded
+4 spawn_burst_writer_cliff pass --scenario spawn_burst --invariant writer_cliff
+1 canary_spawn_burst_queued_untyped_writer_cliff canary:256 --scenario spawn_burst --mutation queued_untyped --invariant writer_cliff
+4 spawn_burst_no_held_wait pass --scenario spawn_burst --invariant no_held_wait
+1 canary_spawn_burst_queued_untyped_no_held_wait canary:256 --scenario spawn_burst --mutation queued_untyped --invariant no_held_wait
+4 spawn_burst_started_or_queued pass --scenario spawn_burst --invariant started_or_queued
+1 canary_spawn_burst_facts_scan_on_writer_started_or_queued canary:64 --scenario spawn_burst --mutation facts_scan_on_writer --invariant started_or_queued
+4 spawn_burst_new_scope_no_replay pass --scenario spawn_burst --invariant new_scope_no_replay
+1 canary_spawn_burst_child_on_parent_log canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant new_scope_no_replay
+4 spawn_burst_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once
+1 spawn_burst_pinned_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once --seed 4
+1 canary_spawn_burst_child_on_parent_log_fold canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant fold_exactly_once
+4 spawn_burst_parent_appends pass --scenario spawn_burst --invariant parent_appends
+1 canary_spawn_burst_spawn_batch_split canary:32 --scenario spawn_burst --mutation spawn_batch_split --invariant parent_appends
+4 spawn_burst_parent_survives pass --scenario spawn_burst --invariant parent_survives
+1 canary_spawn_burst_facts_scan_on_writer_parent_survives canary:64 --scenario spawn_burst --mutation facts_scan_on_writer --invariant parent_survives
+4 spawn_burst_restored_child_no_turns pass --scenario spawn_burst --invariant restored_child_no_turns
+1 canary_spawn_burst_restored_child_takes_turns canary:32 --scenario spawn_burst --mutation restored_child_takes_turns --invariant restored_child_no_turns
+4 spawn_burst_child_bytes pass --scenario spawn_burst --invariant child_bytes
+1 canary_spawn_burst_child_snapshots_every_row canary:16 --scenario spawn_burst --mutation child_snapshots_every_row --invariant child_bytes
+4 spawn_burst_child_placement pass --scenario spawn_burst --invariant child_placement
+1 spawn_burst_plain pass --scenario spawn_burst --wiring plain
+1 canary_spawn_burst_facade_only_child_scope canary:16 --scenario spawn_burst --mutation facade_only_child_scope --invariant child_placement
 4 formats pass --scenario formats
 1 formats_twice pass --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
+1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
@@ -456,6 +512,8 @@ default_table='
 1 canary_one_log_facts_intent_optional canary:8 --scenario one_log_facts --mutation intent_optional
 1 canary_one_log_facts_abandon_unsettled canary:8 --scenario one_log_facts --mutation abandon_unsettled
 1 canary_one_log_facts_cache_inline canary:8 --scenario one_log_facts --mutation cache_inline
+1 canary_one_log_facts_facts_scan_on_writer canary:8 --scenario one_log_facts --mutation facts_scan_on_writer
+1 canary_one_log_facts_fold_stops_at_own_fact canary:8 --scenario one_log_facts --mutation fold_stops_at_own_fact
 4 migrated pass --scenario migrated
 1 migrated_twice pass --scenario migrated --twice
 1 canary_migrated_open_migrates canary:32 --scenario migrated --mutation open_migrates
@@ -482,6 +540,8 @@ default_table='
 1 canary_scope_rider_split canary:16 --scenario scope --mutation rider_split
 1 canary_scope_meter_skips_writer_task canary:16 --scenario scope --mutation meter_skips_writer_task
 1 canary_scope_routes_past_expiry canary:16 --scenario scope --mutation routes_past_expiry
+1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
+1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded
@@ -489,14 +549,18 @@ default_table='
 1 canary_admission_meter_skips_writer_task canary:8 --scenario admission --mutation meter_skips_writer_task
 1 canary_admission_admission_busy_fatal canary:8 --scenario admission --mutation admission_busy_fatal
 1 canary_admission_legacy_admitted_idle canary:8 --scenario admission --mutation legacy_admitted_idle
+1 canary_admission_backfill_takes_serving_lanes canary:8 --scenario admission --mutation backfill_takes_serving_lanes
+1 canary_admission_backfill_ignores_serving_load canary:8 --scenario admission --mutation backfill_ignores_serving_load
 4 thread_scope pass --scenario thread_scope
 1 thread_scope_twice pass --scenario thread_scope --twice
 1 canary_thread_scope_part_dropped canary:16 --scenario thread_scope --mutation part_dropped
 1 canary_thread_scope_listing_skips_dropped canary:16 --scenario thread_scope --mutation listing_skips_dropped
+1 canary_thread_scope_adoption_keeps_history canary:16 --scenario thread_scope --mutation adoption_keeps_history
 1 canary_thread_scope_adoption_skips_retired canary:16 --scenario thread_scope --mutation adoption_skips_retired
 1 canary_thread_scope_adoption_skips_blobs canary:16 --scenario thread_scope --mutation adoption_skips_blobs
 1 canary_thread_scope_resident_drops_blob canary:16 --scenario thread_scope --mutation resident_drops_blob
 1 canary_thread_scope_cache_due_ignores_blob canary:16 --scenario thread_scope --mutation cache_due_ignores_blob
+1 canary_thread_scope_replaced_fold_kept canary:16 --scenario thread_scope --mutation replaced_fold_kept
 1 canary_thread_scope_adoption_skips_checkpoint canary:16 --scenario thread_scope --mutation adoption_skips_checkpoint
 1 canary_thread_scope_job_forwarded canary:16 --scenario thread_scope --mutation job_forwarded
 1 canary_thread_scope_job_rows_dropped canary:16 --scenario thread_scope --mutation job_rows_dropped
@@ -521,13 +585,39 @@ default_table='
 1 canary_thread_scope_store_skips_fence canary:16 --scenario thread_scope --mutation store_skips_fence
 1 canary_thread_scope_journal_loads_finished canary:16 --scenario thread_scope --mutation journal_loads_finished
 1 canary_thread_scope_tail_unbounded canary:16 --scenario thread_scope --mutation tail_unbounded
+1 canary_thread_scope_warm_loads_history canary:16 --scenario thread_scope --mutation warm_loads_history
+1 canary_thread_scope_read_keeps_warm canary:16 --scenario thread_scope --mutation read_keeps_warm
+1 canary_thread_scope_agent_reopen_reads_history canary:16 --scenario thread_scope --mutation agent_reopen_reads_history
+1 canary_thread_scope_cell_reopen_reads_history canary:16 --scenario thread_scope --mutation cell_reopen_reads_history
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
-4 flips pass --scenario flips
+1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
+4 flips pass:1024 --scenario flips
 1 flips_twice pass --scenario flips --twice
 1 canary_flips_flip_off_unreadable canary:16 --scenario flips --mutation flip_off_unreadable
 1 canary_flips_legacy_open_claims canary:16 --scenario flips --mutation legacy_open_claims
 1 canary_flips_resident_drops_blob canary:16 --scenario flips --mutation resident_drops_blob
 1 canary_flips_claim_skips_row canary:16 --scenario flips --mutation claim_skips_row
+1 canary_flips_adopted_serves_legacy canary:16 --scenario flips --mutation adopted_serves_legacy
+1 canary_flips_backfill_rereads_history canary:16 --scenario flips --mutation backfill_rereads_history
+1 canary_flips_switch_misses_tail canary:64 --scenario flips --mutation switch_misses_tail
+1 canary_flips_handed_over_writes canary:64 --scenario flips --mutation handed_over_writes
+1 canary_flips_served_handles_pinned canary:16 --scenario flips --mutation served_handles_pinned
+1 canary_flips_adoption_reads_history canary:16 --scenario flips --mutation adoption_reads_history
+1 canary_flips_child_scope_irreversible canary:16 --scenario flips --mutation child_scope_irreversible
+1 canary_flips_unrouted_spawns_own canary:16 --scenario flips --mutation unrouted_spawns_own
+1 canary_flips_mixed_child_routed canary:16 --scenario flips --mutation mixed_child_routed
+1 flips_routed pass --scenario flips --wiring routed
+1 canary_flips_facade_only_child_scope canary:16 --scenario flips --mutation facade_only_child_scope
+1 canary_flips_child_key_full_path canary:16 --scenario flips --wiring routed --mutation child_key_full_path
+1 canary_flips_over_reopens_legacy_writer canary:16 --scenario flips --mutation over_reopens_legacy_writer
+1 canary_flips_claim_ignores_seal canary:64 --scenario flips --mutation claim_ignores_seal
+1 canary_flips_backfill_stops_at_budget canary:1024 --scenario flips --mutation backfill_stops_at_budget
+1 canary_flips_adoption_race_fails canary:16 --scenario flips --mutation adoption_race_fails
+1 canary_flips_adoption_rescans canary:16 --scenario flips --mutation adoption_rescans
+1 canary_flips_legacy_open_race_fails canary:16 --scenario flips --mutation legacy_open_race_fails
+1 canary_flips_legacy_open_unbounded canary:16 --scenario flips --mutation legacy_open_unbounded
+1 flips_pinned_open_cap pass --scenario flips --seed 0
+1 flips_pinned_open_deadline pass --scenario flips --seed 51
 8 repo_cache pass --scenario repo_cache
 2 repo_cache_twice pass --scenario repo_cache --twice
 1 canary_repo_cache_shared_head canary:8 --scenario repo_cache --mutation shared_head
@@ -811,7 +901,7 @@ run_job() {
   ok=false
   message=""
   case $kind in
-    pass) [ "$status" -eq 0 ] && ok=true ;;
+    pass | pass:*) [ "$status" -eq 0 ] && ok=true ;;
     canary*)
       caught=$(sed -n 's/^MUTATION .* caught by \([0-9]*\) seeds.*/\1/p' "$out" | tail -1)
       floor=1
@@ -829,14 +919,14 @@ run_job() {
   fi
   local replay="$bin --seeds $seed..$end $flags" known=false line log_name=""
   [ "$ok" = false ] && log_name=$started-$name-$seed.log
-  if [ "$ok" = false ] && [ "$kind" = pass ] && [ "$failed" -gt 0 ] && grep -q '^FAIL' "$out"; then
+  if [ "$ok" = false ] && [ "${kind%%:*}" = pass ] && [ "$failed" -gt 0 ] && grep -q '^FAIL' "$out"; then
     known=true
     while read -r line; do
       known_failure "$name" "$line" || { known=false; break; }
     done < <(grep '^FAIL' "$out")
   fi
   record "{\"time\":$started,\"commit\":\"$sha\",\"scenario\":\"$name\",\"kind\":\"$kind\",\"seed\":$seed,\"count\":$count,\"ok\":$ok,\"known\":$known,\"exit\":$status,\"timed_out\":$timed_out,\"passed\":$passed,\"failed\":$failed,\"wall_secs\":$wall,\"log\":\"$log_name\",\"replay\":\"$(json_text "$replay")\",\"message\":\"$(json_text "$message")\"}"
-  if [ "$kind" = pass ]; then
+  if [ "${kind%%:*}" = pass ]; then
     grep '^FAIL' "$out" | head -32 | while read -r line; do
       local failing command seen=false
       known_failure "$name" "$line" && seen=true

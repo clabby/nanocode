@@ -40,6 +40,7 @@ mod rounds;
 mod shared;
 mod side;
 mod telemetry;
+mod title;
 mod turn;
 #[cfg(not(target_family = "wasm"))]
 mod web;
@@ -271,7 +272,10 @@ type CodeTurnCleanup = Arc<dyn Fn(ClaudeToolProgress) -> BackendFuture<()> + Sen
 type NestedToolLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type ToolRecovery = Arc<dyn Fn(&str, ClaudeToolInvocation) -> ToolResultFuture + Send + Sync>;
 type ToolAbandon = Arc<
-    dyn Fn(String) -> BackendFuture<std::result::Result<Option<nanocode_tool_host::ToolOutput>, String>>
+    dyn Fn(
+            String,
+        )
+            -> BackendFuture<std::result::Result<Option<nanocode_tool_host::ToolOutput>, String>>
         + Send
         + Sync,
 >;
@@ -1108,6 +1112,17 @@ impl ClaudeBuilder {
         self.restored_execution_policy(policy, restored)
     }
 
+    pub(crate) fn deferred_execution_policy(
+        self,
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        head: Value,
+        messages: bool,
+    ) -> Result<Self> {
+        let mut restored = Snapshot::decode(head)?;
+        restored.conversation.deferred = Some(durable::Deferred::new(messages));
+        self.restored_execution_policy(policy, Some(restored))
+    }
+
     fn restored_execution_policy(
         mut self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
@@ -1831,7 +1846,10 @@ impl ClaudeBuilder {
             client: self.claude.client.clone(),
             model: self.claude.model.clone(),
             max_tokens: self.max_tokens,
-            output_config: self.effort.map(|effort| crate::OutputConfig { effort }),
+            output_config: self.effort.map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+                format: None,
+            }),
         };
         for name in ["WebSearch", "WebFetch"] {
             let upstream = crate::upstream::tool_definition(name).expect("upstream web definition");
@@ -3057,6 +3075,8 @@ struct Conversation {
     container: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     tool_error_streak: u32,
+    #[serde(skip)]
+    deferred: Option<durable::Deferred>,
 }
 impl Conversation {
     const CODE_CALL_ROUNDS: usize = 256;
@@ -3985,7 +4005,7 @@ async fn fail_begun(
         let _ = policy.release(id).await;
         return;
     }
-    let checkpoint = match state.conversation.lend().await {
+    let checkpoint = match state.lend_conversation().await {
         Ok(mut conversation) => state
             .snapshot(&mut conversation)
             .await
@@ -4561,6 +4581,7 @@ impl State {
             if self.life.stopped() {
                 return Err(NanocodeError::AgentStopped);
             }
+            self.restore_deferred(&mut conversation).await?;
             return self.snapshot(&mut conversation).await;
         }
         if self.boundary_stale.load(Ordering::SeqCst) {
@@ -4575,6 +4596,11 @@ impl State {
         }
 
         snapshot.developer_notices = Vec::clone(&self.developer_notices.get());
+        if let Some(deferred) = snapshot.conversation.deferred {
+            let (conversation, stopped) = self.restored_conversation(deferred).await?;
+            snapshot.conversation = conversation;
+            snapshot.developer_notices.extend(stopped);
+        }
         snapshot.conversation.pending_continuation = false;
         snapshot.conversation.previous_message_id = None;
         snapshot.conversation.container = None;
@@ -5620,7 +5646,10 @@ impl State {
                 kind: crate::CacheType::Ephemeral,
                 ttl: self.cache_ttl(),
             }),
-            output_config: effort.map(|effort| crate::OutputConfig { effort }),
+            output_config: effort.map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+                format: None,
+            }),
             speed,
             tool_choice: None,
             thinking,
@@ -5775,7 +5804,7 @@ impl State {
         let claimed = Arc::clone(&claim);
         let held = Arc::clone(&cancel);
         let turn = async move {
-            let mut conversation = self.conversation.lend().await?;
+            let mut conversation = self.lend_conversation().await?;
             if claimed.swap(true, Ordering::SeqCst) || (waits && held.is_cancelled()) {
                 return Err(NanocodeError::TurnCancelled);
             }
@@ -6988,6 +7017,10 @@ impl LifecycleBackend for Driver {
     ) -> BackendFuture<Result<nanocode_agent_core::SideAnswer>> {
         let state = self.state.clone();
         Box::pin(async move { state.side_question(question).await })
+    }
+    fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.generate_title(prompt).await })
     }
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();

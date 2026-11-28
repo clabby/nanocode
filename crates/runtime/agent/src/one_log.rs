@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
@@ -43,6 +46,7 @@ use crate::{
     turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
 };
 
+mod children;
 mod export;
 mod facts;
 mod import;
@@ -51,6 +55,7 @@ mod over;
 pub(crate) mod shared;
 mod wakes;
 
+pub use children::{ChildScope, child_scope};
 pub use export::Exported;
 pub use facts::sim as facts_sim;
 pub(crate) use facts::{Owners, Scope as FactScope, UNKNOWN_OUTCOME, in_scope, unknown_outcome};
@@ -96,11 +101,13 @@ impl Default for Policy {
 
 pub struct OneLog {
     answered: Atom<BTreeMap<(String, u64), u64>>,
+    children: children::Children,
     retired_max: Option<usize>,
     dispatched: Atom<BTreeMap<(String, u64), BTreeSet<u64>>>,
     deferred_settles: Atom<bool>,
     durable_settles: Atom<bool>,
     effects: Atom<Effects>,
+    handed: Arc<AtomicBool>,
     live: Atom<BTreeSet<(String, u64)>>,
     log: nanocode_turnlog::TurnLog,
     owed: Atom<bool>,
@@ -122,6 +129,8 @@ enum Admission {
 
 #[derive(Clone)]
 pub struct OneLogStore(Arc<OneLog>);
+
+pub(crate) struct ParentStore(pub(crate) Arc<OneLog>);
 
 pub struct OneLogJournals(Arc<OneLog>);
 
@@ -521,24 +530,38 @@ impl OneLog {
     pub(crate) async fn opened(
         log: nanocode_turnlog::TurnLog,
         policy: Policy,
+        routed: Option<Arc<dyn nanocode_turnlog::LogHost>>,
     ) -> Result<Arc<Self>, StoreError> {
         let log = log
             .retain_finished(policy.retain_finished)
             .host_calls_within(policy.host_call_bound)
             .row_limit(policy.max_row_bytes)
-            .max_tail_bytes(if thread_scope_sim::mutated(thread_scope_sim::Mutation::TailUnbounded) {
-                None
-            } else {
-                policy.max_tail_bytes
-            })
+            .max_tail_bytes(
+                if thread_scope_sim::mutated(thread_scope_sim::Mutation::TailUnbounded) {
+                    None
+                } else {
+                    policy.max_tail_bytes
+                },
+            )
             .chain_bytes_max(policy.chain_bytes_max)
             .snapshot_ratio(policy.snapshot_ratio)
             .snapshot_rows(policy.snapshot_rows);
+        let tail_min = children::snapshot_tail_min(log.scope(), &policy);
+        let log = log.snapshot_tail_min(tail_min);
         log.write_within(|writing| {
             writing.retire_finished();
             Box::pin(std::future::ready(Ok::<_, StoreError>(())))
         })
         .await?;
+        let spawned = log
+            .read(|fold| {
+                children::spawned_ids(fold.hosts())
+                    .into_iter()
+                    .filter(|state| children::routed(fold.knows_state(state), true))
+                    .collect()
+            })
+            .await;
+        let children = children::Children::new(routed, &policy, spawned);
         let recovering = log
             .read(|fold| {
                 fold.turns()
@@ -550,10 +573,12 @@ impl OneLog {
             .await;
         Ok(Arc::new_cyclic(|this| Self {
             answered: Atom::default(),
+            children,
             deferred_settles: Atom::new(false),
             dispatched: Atom::default(),
             durable_settles: Atom::new(false),
             effects: Atom::new(Effects::builtin().merged(policy.effects)),
+            handed: Arc::new(AtomicBool::new(false)),
             live: Atom::default(),
             log,
             owed: Atom::new(false),
@@ -575,6 +600,11 @@ impl OneLog {
         self.log.scope()
     }
 
+    #[must_use]
+    pub fn jobs(&self) -> u64 {
+        self.log.jobs()
+    }
+
     fn weak(&self) -> Weak<Self> {
         Weak::clone(&self.this)
     }
@@ -591,50 +621,48 @@ impl OneLog {
 
     pub async fn settle_deferred(&self) -> Result<(), StoreError> {
         let this = self.weak();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let this = upgraded(&this);
-                    if *this.owed.get() && writing.buffered() > 0 {
-                        writing.commit(Point::Progress).await?;
-                    } else {
-                        writing.unride();
-                    }
-                    this.owed.set(false);
-                    Ok(())
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let this = upgraded(&this);
+                if *this.owed.get() && writing.buffered() > 0 {
+                    writing.commit(Point::Progress).await?;
+                } else {
+                    writing.unride();
+                }
+                this.owed.set(false);
+                Ok(())
             })
-            .await
+        })
+        .await
     }
 
     async fn carried(&self, carried: Carried) -> Result<bool, StoreError> {
         let this = self.weak();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let this = upgraded(&this);
-                    if !*this.owed.get() || writing.buffered() == 0 {
-                        this.owed.set(false);
-                        return Ok(false);
-                    }
-                    let statements = carried
-                        .statements
-                        .iter()
-                        .map(|(sql, params)| SqlStatement {
-                            sql,
-                            params: params.iter().map(String::as_str).collect(),
-                        })
-                        .collect::<Vec<_>>();
-                    let rider = Rider {
-                        host: carried.host,
-                        statements: &statements,
-                    };
-                    let (_, carried) = writing.commit_carrying(Point::Progress, rider).await?;
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let this = upgraded(&this);
+                if !*this.owed.get() || writing.buffered() == 0 {
                     this.owed.set(false);
-                    Ok(carried)
-                })
+                    return Ok(false);
+                }
+                let statements = carried
+                    .statements
+                    .iter()
+                    .map(|(sql, params)| SqlStatement {
+                        sql,
+                        params: params.iter().map(String::as_str).collect(),
+                    })
+                    .collect::<Vec<_>>();
+                let rider = Rider {
+                    host: carried.host,
+                    statements: &statements,
+                };
+                let (_, carried) = writing.commit_carrying(Point::Progress, rider).await?;
+                this.owed.set(false);
+                Ok(carried)
             })
-            .await
+        })
+        .await
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
@@ -697,19 +725,69 @@ impl OneLog {
             .await
     }
 
+    fn writes<R, E, J>(&self, job: J) -> impl Future<Output = Result<R, E>>
+    where
+        R: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+        J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
+    {
+        let handed = Arc::clone(&self.handed);
+        self.log.write_within(move |writing| {
+            if handed.load(Ordering::Acquire)
+                && !thread_scope_sim::mutated(thread_scope_sim::Mutation::HandedOverWrites)
+            {
+                let refused: StoreFuture<'_, Result<R, E>> =
+                    Box::pin(std::future::ready(Err(E::from(StoreError::Fenced))));
+                return refused;
+            }
+            job(writing)
+        })
+    }
+
+    fn appends<R, E, J>(&self, job: J) -> impl Future<Output = Result<R, E>>
+    where
+        R: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+        J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
+    {
+        let handed = Arc::clone(&self.handed);
+        self.log.append_within(move |writing| {
+            if handed.load(Ordering::Acquire)
+                && !thread_scope_sim::mutated(thread_scope_sim::Mutation::HandedOverWrites)
+            {
+                let refused: StoreFuture<'_, Result<R, E>> =
+                    Box::pin(std::future::ready(Err(E::from(StoreError::Fenced))));
+                return refused;
+            }
+            job(writing)
+        })
+    }
+
+    pub(crate) fn handed(&self) -> bool {
+        self.handed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn owner_tokens(&self) -> Vec<(String, OwnerToken)> {
+        self.owners.read(|owners| {
+            owners
+                .iter()
+                .map(|(state_id, owner)| (state_id.clone(), owner.clone()))
+                .collect()
+        })
+    }
+
     async fn written<R, E, J>(&self, failed: fn(StoreError) -> E, job: J) -> Result<R, E>
     where
         R: Send + 'static,
         E: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
     {
-        self.log
-            .write_within(move |writing| {
-                let work = job(writing);
-                Box::pin(async move { Ok::<_, StoreError>(work.await) })
-            })
-            .await
-            .map_err(failed)?
+        self.writes(move |writing| {
+            let work = job(writing);
+            Box::pin(async move { Ok::<_, StoreError>(work.await) })
+        })
+        .await
+        .map_err(failed)?
     }
 
     async fn journal_hold<T: Send + 'static>(
@@ -735,12 +813,12 @@ impl OneLog {
 
     #[must_use]
     pub fn gate(self: &Arc<Self>) -> Arc<dyn EffectGate> {
-        Arc::clone(self) as Arc<dyn EffectGate>
+        Arc::new(children::ChildGate(Arc::clone(self)))
     }
 
     #[must_use]
     pub fn sink(self: &Arc<Self>) -> Arc<dyn CellJournalSink> {
-        Arc::new(OneLogJournals(Arc::clone(self)))
+        Arc::new(children::ChildSink(Arc::clone(self)))
     }
 
     pub async fn journals(self: &Arc<Self>) -> Result<CellJournals, StoreError> {
@@ -753,93 +831,88 @@ impl OneLog {
         cell: Option<u64>,
     ) -> Result<BTreeMap<String, Vec<CellJournal>>, StoreError> {
         let only = only.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let only = only.as_str();
-                    writing.load_owners(&[only.to_owned()]).await?;
-                    let mut whole = BTreeSet::new();
-                    let mut shared = Vec::new();
-                    let mut catalogs = BTreeSet::new();
-                    for (session, id, updates) in writing.fold().cells_of(Some(only)) {
-                        if cell.is_some_and(|cell| cell != id) {
-                            continue;
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let only = only.as_str();
+                writing.load_owners(&[only.to_owned()]).await?;
+                let mut whole = BTreeSet::new();
+                let mut shared = Vec::new();
+                let mut catalogs = BTreeSet::new();
+                for (session, id, updates) in writing.fold().cells_of(Some(only)) {
+                    if cell.is_some_and(|cell| cell != id) {
+                        continue;
+                    }
+                    for update in updates {
+                        if let Some(digest) = shared::catalog(update, TOOLS_MARK)? {
+                            catalogs.insert(stored_key(TOOLS_MARK, &digest));
                         }
-                        for update in updates {
-                            if let Some(digest) = shared::catalog(update, TOOLS_MARK)? {
-                                catalogs.insert(stored_key(TOOLS_MARK, &digest));
-                            }
-                        }
-                        let wanted = match cell {
-                            Some(cell) => id == cell,
-                            None => !shared::finished(updates)?,
+                    }
+                    let wanted = match cell {
+                        Some(cell) => id == cell,
+                        None => !shared::finished(updates)?,
+                    };
+                    if wanted {
+                        whole.insert(id);
+                        shared.extend(shared::result_keys(session, updates)?);
+                    }
+                }
+                let mut wanted = shared.clone();
+                wanted.extend(catalogs);
+                writing.load_owners(&wanted).await?;
+                let fold = writing.fold();
+                restored(fold, only, &whole, &shared);
+                let mut sessions: BTreeMap<String, Vec<CellJournal>> = BTreeMap::new();
+                let mut catalogs: HashMap<String, Arc<[Value]>> = HashMap::new();
+                for (session, id, updates) in fold.cells_of(Some(only)) {
+                    if cell.is_some_and(|cell| cell != id) {
+                        continue;
+                    }
+                    let loaded = whole.contains(&id);
+                    let mut decoded = Vec::with_capacity(updates.len());
+                    for update in updates {
+                        let update = if loaded {
+                            shared::with_results(fold, session, update)?
+                        } else {
+                            shared::without_results(update)?
                         };
-                        if wanted {
-                            whole.insert(id);
-                            shared.extend(shared::result_keys(session, updates)?);
-                        }
-                    }
-                    let mut wanted = shared.clone();
-                    wanted.extend(catalogs);
-                    writing.load_owners(&wanted).await?;
-                    let fold = writing.fold();
-                    restored(fold, only, &whole, &shared);
-                    let mut sessions: BTreeMap<String, Vec<CellJournal>> = BTreeMap::new();
-                    let mut catalogs: HashMap<String, Arc<[Value]>> = HashMap::new();
-                    for (session, id, updates) in fold.cells_of(Some(only)) {
-                        if cell.is_some_and(|cell| cell != id) {
-                            continue;
-                        }
-                        let loaded = whole.contains(&id);
-                        let mut decoded = Vec::with_capacity(updates.len());
-                        for update in updates {
-                            let update = if loaded {
-                                shared::with_results(fold, session, update)?
-                            } else {
-                                shared::without_results(update)?
+                        let mut update = serde_json::from_str::<CellJournalUpdate>(&update)
+                            .map_err(|error| invalid(format!("cell journal update: {error}")))?;
+                        if let Some(header) = update.header.as_mut()
+                            && let [Value::Object(mark)] = &*header.tools
+                            && let Some(digest) = mark.get(TOOLS_MARK).and_then(Value::as_str)
+                        {
+                            let tools = match catalogs.get(digest) {
+                                Some(tools) => Arc::clone(tools),
+                                None => {
+                                    let catalog = fold
+                                        .stored(&stored_key(TOOLS_MARK, digest))
+                                        .ok_or_else(|| invalid(format!("tool catalog {digest}")))?;
+                                    let tools: Arc<[Value]> =
+                                        serde_json::from_str::<Vec<Value>>(catalog)
+                                            .map_err(|error| {
+                                                invalid(format!("tool catalog: {error}"))
+                                            })?
+                                            .into();
+                                    catalogs.insert(digest.to_owned(), Arc::clone(&tools));
+                                    tools
+                                }
                             };
-                            let mut update = serde_json::from_str::<CellJournalUpdate>(&update)
-                                .map_err(|error| {
-                                    invalid(format!("cell journal update: {error}"))
-                                })?;
-                            if let Some(header) = update.header.as_mut()
-                                && let [Value::Object(mark)] = &*header.tools
-                                && let Some(digest) = mark.get(TOOLS_MARK).and_then(Value::as_str)
-                            {
-                                let tools = match catalogs.get(digest) {
-                                    Some(tools) => Arc::clone(tools),
-                                    None => {
-                                        let catalog = fold
-                                            .stored(&stored_key(TOOLS_MARK, digest))
-                                            .ok_or_else(|| {
-                                                invalid(format!("tool catalog {digest}"))
-                                            })?;
-                                        let tools: Arc<[Value]> =
-                                            serde_json::from_str::<Vec<Value>>(catalog)
-                                                .map_err(|error| {
-                                                    invalid(format!("tool catalog: {error}"))
-                                                })?
-                                                .into();
-                                        catalogs.insert(digest.to_owned(), Arc::clone(&tools));
-                                        tools
-                                    }
-                                };
-                                header.tools = tools;
-                            }
-                            decoded.push(update);
+                            header.tools = tools;
                         }
-                        if let Some(mut journal) = CellJournal::fold(decoded) {
-                            journal.unloaded = !loaded;
-                            sessions
-                                .entry(session.to_owned())
-                                .or_default()
-                                .push(journal);
-                        }
+                        decoded.push(update);
                     }
-                    Ok(sessions)
-                })
+                    if let Some(mut journal) = CellJournal::fold(decoded) {
+                        journal.unloaded = !loaded;
+                        sessions
+                            .entry(session.to_owned())
+                            .or_default()
+                            .push(journal);
+                    }
+                }
+                Ok(sessions)
             })
-            .await
+        })
+        .await
     }
 
     async fn whole(
@@ -875,27 +948,25 @@ impl OneLog {
 
     pub async fn field(&self, key: &str, value: Box<RawValue>) -> Result<(), StoreError> {
         let key = key.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let key = key.as_str();
-                    put_host(writing, key, value)
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let key = key.as_str();
+                put_host(writing, key, value)
             })
-            .await
+        })
+        .await
     }
 
     pub async fn effect(&self, key: &str, value: Box<RawValue>) -> Result<u64, StoreError> {
         let key = key.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let key = key.as_str();
-                    put_host(writing, key, value)?;
-                    writing.commit(Point::Call).await
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let key = key.as_str();
+                put_host(writing, key, value)?;
+                writing.commit(Point::Call).await
             })
-            .await
+        })
+        .await
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
@@ -914,8 +985,7 @@ impl OneLog {
         let this = self.weak();
         let submission = submission.clone();
         let admitted = self
-            .log
-            .write_within(move |writing| {
+            .writes(move |writing| {
                 Box::pin(async move {
                     let this = upgraded(&this);
                     this.admitted(writing, &submission, digest, prompt, &derived, durable)
@@ -1027,32 +1097,31 @@ impl OneLog {
 
     pub async fn append(&self, entries: &[LogEntry]) -> Result<Vec<LoggedEvent>, StoreError> {
         let entries = entries.to_vec();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let entries = entries.as_slice();
-                    writing.secure().await?;
-                    let mut events = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        let seq = writing.next_event();
-                        let at = now();
-                        writing.push(Record::Event {
-                            at,
-                            event: entry.event.clone(),
-                            seq,
-                            turn: entry.request_id.clone(),
-                        })?;
-                        events.push(logged(
-                            seq,
-                            entry.request_id.as_deref(),
-                            at,
-                            entry.event.clone(),
-                        ));
-                    }
-                    Ok(events)
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let entries = entries.as_slice();
+                writing.secure().await?;
+                let mut events = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let seq = writing.next_event();
+                    let at = now();
+                    writing.push(Record::Event {
+                        at,
+                        event: entry.event.clone(),
+                        seq,
+                        turn: entry.request_id.clone(),
+                    })?;
+                    events.push(logged(
+                        seq,
+                        entry.request_id.as_deref(),
+                        at,
+                        entry.event.clone(),
+                    ));
+                }
+                Ok(events)
             })
-            .await
+        })
+        .await
     }
 
     pub async fn turn(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
@@ -1160,88 +1229,88 @@ impl OneLog {
         }
         let this = self.weak();
         let request_id = request_id.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let this = upgraded(&this);
-                    let request_id = request_id.as_str();
-                    let Some(turn) = writing.fold().turn(request_id) else {
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let this = upgraded(&this);
+                let request_id = request_id.as_str();
+                let Some(turn) = writing.fold().turn(request_id) else {
+                    return Ok(None);
+                };
+                let previous = match turn.phase {
+                    Phase::Finished { .. } => return Ok(None),
+                    Phase::Queued { .. } => TurnState::Queued,
+                    Phase::Running { .. } => TurnState::Running,
+                };
+                let recovering = this.recovering.read(|turns| turns.contains(request_id));
+                if recovering {
+                    let attempt = writing.fold().next_attempt(request_id);
+                    if attempt > this.restarts {
+                        let fields = Map::from_iter([(
+                            "error".to_owned(),
+                            Value::String(format!(
+                                "the turn restarted {} times without progress",
+                                attempt - 1
+                            )),
+                        )]);
+                        this.close(writing, request_id, TurnState::Failed, &fields)
+                            .await?;
                         return Ok(None);
-                    };
-                    let previous = match turn.phase {
-                        Phase::Finished { .. } => return Ok(None),
-                        Phase::Queued { .. } => TurnState::Queued,
-                        Phase::Running { .. } => TurnState::Running,
-                    };
-                    let recovering = this.recovering.read(|turns| turns.contains(request_id));
-                    if recovering {
-                        let attempt = writing.fold().next_attempt(request_id);
-                        if attempt > this.restarts {
-                            let fields = Map::from_iter([(
-                                "error".to_owned(),
-                                Value::String(format!(
-                                    "the turn restarted {} times without progress",
-                                    attempt - 1
-                                )),
-                            )]);
-                            this.close(writing, request_id, TurnState::Failed, &fields)
-                                .await?;
-                            return Ok(None);
-                        }
-                        let fold = writing.fold();
-                        let unknown = fold
-                            .unknown()
-                            .into_iter()
-                            .filter(|call_id| fold.intent(call_id).is_none())
-                            .collect::<Vec<_>>();
-                        if unknown.is_empty() {
-                            put_fact(
-                                writing,
-                                &Fact::Marker(Marker::Recovery {
-                                    turn: request_id.to_owned(),
-                                    attempt,
-                                    at: None,
-                                }),
-                            )?;
-                        } else {
-                            writing.push(Record::Recovery {
-                                at: None,
-                                attempt,
+                    }
+                    let fold = writing.fold();
+                    let unknown = fold
+                        .unknown()
+                        .into_iter()
+                        .filter(|call_id| fold.intent(call_id).is_none())
+                        .collect::<Vec<_>>();
+                    if unknown.is_empty() {
+                        put_fact(
+                            writing,
+                            &Fact::Marker(Marker::Recovery {
                                 turn: request_id.to_owned(),
-                                unknown,
-                            })?;
-                        }
+                                attempt,
+                                at: None,
+                            }),
+                        )?;
                     } else {
-                        writing.secure().await?;
+                        writing.push(Record::Recovery {
+                            at: None,
+                            attempt,
+                            turn: request_id.to_owned(),
+                            unknown,
+                        })?;
                     }
-                    let seq = writing.next_event();
-                    let at = now();
-                    let body = raw(&Lifecycle {
-                        kind: "running",
-                        request_id,
-                    })?;
-                    put_fact(writing, &status_fact(request_id, TurnStatus::Running))?;
-                    writing.push(Record::Event {
-                        at,
-                        event: body.clone(),
-                        seq,
-                        turn: Some(request_id.to_owned()),
-                    })?;
-                    if recovering {
-                        writing.commit(Point::Recovery).await?;
-                        this.recovering.update(|turns| turns.remove(request_id));
-                    }
-                    let record = record_of(writing.fold().turn(request_id).ok_or_else(|| {
+                } else {
+                    writing.secure().await?;
+                }
+                let seq = writing.next_event();
+                let at = now();
+                let body = raw(&Lifecycle {
+                    kind: "running",
+                    request_id,
+                })?;
+                put_fact(writing, &status_fact(request_id, TurnStatus::Running))?;
+                writing.push(Record::Event {
+                    at,
+                    event: body.clone(),
+                    seq,
+                    turn: Some(request_id.to_owned()),
+                })?;
+                if recovering {
+                    writing.commit(Point::Recovery).await?;
+                    this.recovering.update(|turns| turns.remove(request_id));
+                }
+                let record =
+                    record_of(writing.fold().turn(request_id).ok_or_else(|| {
                         invalid(format!("started turn {request_id} is missing"))
                     })?)?;
-                    Ok(Some(Started {
-                        previous,
-                        record,
-                        event: logged(seq, Some(request_id), at, body),
-                    }))
-                })
+                Ok(Some(Started {
+                    previous,
+                    record,
+                    event: logged(seq, Some(request_id), at, body),
+                }))
             })
-            .await
+        })
+        .await
     }
 
     pub async fn finish(
@@ -1253,22 +1322,21 @@ impl OneLog {
         let this = self.weak();
         let request_id = request_id.to_owned();
         let fields = fields.clone();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let this = upgraded(&this);
-                    let request_id = request_id.as_str();
-                    let fields = &fields;
-                    match writing.fold().turn(request_id).map(|turn| &turn.phase) {
-                        None | Some(Phase::Finished { .. }) => Ok(None),
-                        Some(_) => this
-                            .close(writing, request_id, state, fields)
-                            .await
-                            .map(Some),
-                    }
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let this = upgraded(&this);
+                let request_id = request_id.as_str();
+                let fields = &fields;
+                match writing.fold().turn(request_id).map(|turn| &turn.phase) {
+                    None | Some(Phase::Finished { .. }) => Ok(None),
+                    Some(_) => this
+                        .close(writing, request_id, state, fields)
+                        .await
+                        .map(Some),
+                }
             })
-            .await
+        })
+        .await
     }
 
     pub async fn cancel(
@@ -1280,8 +1348,7 @@ impl OneLog {
         let id = request_id.to_owned();
         let fields = fields.clone();
         let held = self
-            .log
-            .write_within(move |writing| {
+            .writes(move |writing| {
                 Box::pin(async move {
                     let this = upgraded(&this);
                     this.cancelled(writing, &id, &fields).await
@@ -1332,59 +1399,57 @@ impl OneLog {
         let this = self.weak();
         let request_id = request_id.to_owned();
         let digest = digest.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let this = upgraded(&this);
-                    let request_id = request_id.as_str();
-                    let digest = digest.as_str();
-                    let queued = writing.fold().turn(request_id).is_some_and(|turn| {
-                        matches!(turn.phase, Phase::Queued { .. }) && turn.digest == digest
-                    });
-                    if !queued {
-                        return Ok(None);
-                    }
-                    let fields = Map::from_iter([
-                        ("cancelled".to_owned(), Value::Bool(true)),
-                        ("steered".to_owned(), Value::Bool(true)),
-                    ]);
-                    this.close(writing, request_id, TurnState::Cancelled, &fields)
-                        .await
-                        .map(Some)
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let this = upgraded(&this);
+                let request_id = request_id.as_str();
+                let digest = digest.as_str();
+                let queued = writing.fold().turn(request_id).is_some_and(|turn| {
+                    matches!(turn.phase, Phase::Queued { .. }) && turn.digest == digest
+                });
+                if !queued {
+                    return Ok(None);
+                }
+                let fields = Map::from_iter([
+                    ("cancelled".to_owned(), Value::Bool(true)),
+                    ("steered".to_owned(), Value::Bool(true)),
+                ]);
+                this.close(writing, request_id, TurnState::Cancelled, &fields)
+                    .await
+                    .map(Some)
             })
-            .await
+        })
+        .await
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         let request_id = request_id.to_owned();
         let note = note.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let request_id = request_id.as_str();
-                    let note = note.as_str();
-                    let running = writing
-                        .fold()
-                        .turn(request_id)
-                        .is_some_and(|turn| matches!(turn.phase, Phase::Running { .. }));
-                    if !running {
-                        return Ok(());
-                    }
-                    settle_stopped(writing, request_id)?;
-                    put_fact(
-                        writing,
-                        &status_fact(
-                            request_id,
-                            TurnStatus::Interrupted {
-                                note: note.to_owned(),
-                            },
-                        ),
-                    )
-                    .map(drop)
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let request_id = request_id.as_str();
+                let note = note.as_str();
+                let running = writing
+                    .fold()
+                    .turn(request_id)
+                    .is_some_and(|turn| matches!(turn.phase, Phase::Running { .. }));
+                if !running {
+                    return Ok(());
+                }
+                settle_stopped(writing, request_id)?;
+                put_fact(
+                    writing,
+                    &status_fact(
+                        request_id,
+                        TurnStatus::Interrupted {
+                            note: note.to_owned(),
+                        },
+                    ),
+                )
+                .map(drop)
             })
-            .await
+        })
+        .await
     }
 
     pub async fn retry(
@@ -1398,8 +1463,7 @@ impl OneLog {
         let error = error.to_owned();
         let kind = kind.to_owned();
         let held = self
-            .log
-            .write_within(move |writing| {
+            .writes(move |writing| {
                 Box::pin(async move { retried(writing, &id, &error, &kind, retry_at).await })
             })
             .await?;
@@ -1415,86 +1479,84 @@ impl OneLog {
             return Ok(0);
         }
         let turns = turns.to_vec();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let turns = turns.as_slice();
-                    let mut imported = false;
-                    let mut highest = 0;
-                    for turn in turns {
-                        let fold = writing.fold();
-                        if fold.turn(&turn.request_id).is_some()
-                            || fold.retired(&turn.request_id).is_some()
-                        {
-                            continue;
-                        }
-                        let id = turn.request_id.as_str();
-                        let first = turn.first_seq.unwrap_or(0);
-                        writing.push(Record::Admitted {
-                            digest: submission_digest(&turn.prompt, turn.hand.as_deref())?,
-                            first,
-                            hand: turn.hand.clone(),
-                            metadata: turn.metadata.clone(),
-                            prompt: raw(&turn.prompt)?,
-                            turn: id.to_owned(),
-                        })?;
-                        let status = |status| Record::Status {
-                            status,
-                            turn: id.to_owned(),
-                        };
-                        match outcome(turn.state) {
-                            Some(outcome) => {
-                                let result = raw(&Finished {
-                                    kind: "result",
-                                    request_id: id,
-                                    status: turn.state.as_str(),
-                                    fields: turn.result.as_ref().unwrap_or(&Map::new()),
-                                })?;
-                                let last = match turn.last_seq {
-                                    Some(last) => last,
-                                    None => {
-                                        let last = writing.next_event();
-                                        writing.push(Record::Event {
-                                            at: now(),
-                                            event: result.clone(),
-                                            seq: last,
-                                            turn: Some(id.to_owned()),
-                                        })?;
-                                        last
-                                    }
-                                };
-                                highest = highest.max(last);
-                                writing.push(status(Status::Finished {
-                                    last,
-                                    outcome,
-                                    result,
-                                }))?;
-                            }
-                            None if turn.state == TurnState::Running => {
-                                writing.push(status(Status::Running))?;
-                                if turn.cancel_requested {
-                                    writing.push(status(Status::Cancelling))?;
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let turns = turns.as_slice();
+                let mut imported = false;
+                let mut highest = 0;
+                for turn in turns {
+                    let fold = writing.fold();
+                    if fold.turn(&turn.request_id).is_some()
+                        || fold.retired(&turn.request_id).is_some()
+                    {
+                        continue;
+                    }
+                    let id = turn.request_id.as_str();
+                    let first = turn.first_seq.unwrap_or(0);
+                    writing.push(Record::Admitted {
+                        digest: submission_digest(&turn.prompt, turn.hand.as_deref())?,
+                        first,
+                        hand: turn.hand.clone(),
+                        metadata: turn.metadata.clone(),
+                        prompt: raw(&turn.prompt)?,
+                        turn: id.to_owned(),
+                    })?;
+                    let status = |status| Record::Status {
+                        status,
+                        turn: id.to_owned(),
+                    };
+                    match outcome(turn.state) {
+                        Some(outcome) => {
+                            let result = raw(&Finished {
+                                kind: "result",
+                                request_id: id,
+                                status: turn.state.as_str(),
+                                fields: turn.result.as_ref().unwrap_or(&Map::new()),
+                            })?;
+                            let last = match turn.last_seq {
+                                Some(last) => last,
+                                None => {
+                                    let last = writing.next_event();
+                                    writing.push(Record::Event {
+                                        at: now(),
+                                        event: result.clone(),
+                                        seq: last,
+                                        turn: Some(id.to_owned()),
+                                    })?;
+                                    last
                                 }
-                                if let Some(note) = &turn.note {
-                                    writing
-                                        .push(status(Status::Interrupted { note: note.clone() }))?;
-                                }
-                            }
-                            None => {}
+                            };
+                            highest = highest.max(last);
+                            writing.push(status(Status::Finished {
+                                last,
+                                outcome,
+                                result,
+                            }))?;
                         }
-                        highest = highest.max(first);
-                        imported = true;
+                        None if turn.state == TurnState::Running => {
+                            writing.push(status(Status::Running))?;
+                            if turn.cancel_requested {
+                                writing.push(status(Status::Cancelling))?;
+                            }
+                            if let Some(note) = &turn.note {
+                                writing.push(status(Status::Interrupted { note: note.clone() }))?;
+                            }
+                        }
+                        None => {}
                     }
-                    if highest > writing.fold().last_event() {
-                        writing.push(Record::Floor { seq: highest })?;
-                    }
-                    if imported {
-                        writing.commit(Point::Admission).await?;
-                    }
-                    Ok(turns.len())
-                })
+                    highest = highest.max(first);
+                    imported = true;
+                }
+                if highest > writing.fold().last_event() {
+                    writing.push(Record::Floor { seq: highest })?;
+                }
+                if imported {
+                    writing.commit(Point::Admission).await?;
+                }
+                Ok(turns.len())
             })
-            .await
+        })
+        .await
     }
 
     pub async fn import_events(
@@ -1517,7 +1579,7 @@ impl OneLog {
         }
         let this = self.weak();
         let events = events.to_vec();
-        self.log.write_within(move |writing| Box::pin(async move {
+        self.writes(move |writing| Box::pin(async move {
 let this = upgraded(&this);
 let events = events.as_slice();
         let ends = writing.fold().ends();
@@ -1604,70 +1666,67 @@ let events = events.as_slice();
         let request_id = request_id.to_owned();
         let edit_id = edit_id.to_owned();
         let text = text.to_owned();
-        self.log
-            .write_within(move |writing| {
-                Box::pin(async move {
-                    let request_id = request_id.as_str();
-                    let edit_id = edit_id.as_str();
-                    let text = text.as_str();
-                    let Some(turn) = writing.fold().turn(request_id) else {
-                        return Ok(Guarded::Ready(Replaced::NotQueued));
-                    };
-                    if let Some(applied) = turn.edits.get(edit_id) {
-                        return Ok(Guarded::Ready(if *applied == edit || *applied == derived {
-                            Replaced::Applied(None)
-                        } else {
-                            Replaced::Conflict
-                        }));
-                    }
-                    if steering {
-                        return Ok(Guarded::Steering);
-                    }
-                    if !matches!(turn.phase, Phase::Queued { .. }) {
-                        return Ok(Guarded::Ready(Replaced::NotQueued));
-                    }
-                    let prompt =
-                        serde_json::from_str::<Prompt>(turn.prompt.get()).map_err(|error| {
-                            invalid(format!("prompt of turn {request_id}: {error}"))
-                        })?;
-                    let prompt = edited(&prompt, text)?;
-                    let body = raw(&Replacement {
-                        digest: &edit,
-                        edit_id,
-                        kind: "replaced",
-                        request_id,
-                    })?;
-                    let seq = writing.next_event();
-                    let at = now();
-                    writing.push(Record::Event {
-                        at,
-                        event: body.clone(),
-                        seq,
-                        turn: Some(request_id.to_owned()),
-                    })?;
-                    put_fact(
-                        writing,
-                        &Fact::Input(Input {
-                            turn: request_id.to_owned(),
-                            kind: InputKind::Edit {
-                                edit_id: edit_id.to_owned(),
-                            },
-                            value: raw(&prompt)?,
-                            metadata: request,
-                            hand: None,
-                            first: None,
-                        }),
-                    )?;
-                    writing.commit(Point::Admission).await?;
-                    Ok(Guarded::Ready(Replaced::Applied(Some(logged(
-                        seq,
-                        Some(request_id),
-                        at,
-                        body,
-                    )))))
-                })
+        self.writes(move |writing| {
+            Box::pin(async move {
+                let request_id = request_id.as_str();
+                let edit_id = edit_id.as_str();
+                let text = text.as_str();
+                let Some(turn) = writing.fold().turn(request_id) else {
+                    return Ok(Guarded::Ready(Replaced::NotQueued));
+                };
+                if let Some(applied) = turn.edits.get(edit_id) {
+                    return Ok(Guarded::Ready(if *applied == edit || *applied == derived {
+                        Replaced::Applied(None)
+                    } else {
+                        Replaced::Conflict
+                    }));
+                }
+                if steering {
+                    return Ok(Guarded::Steering);
+                }
+                if !matches!(turn.phase, Phase::Queued { .. }) {
+                    return Ok(Guarded::Ready(Replaced::NotQueued));
+                }
+                let prompt = serde_json::from_str::<Prompt>(turn.prompt.get())
+                    .map_err(|error| invalid(format!("prompt of turn {request_id}: {error}")))?;
+                let prompt = edited(&prompt, text)?;
+                let body = raw(&Replacement {
+                    digest: &edit,
+                    edit_id,
+                    kind: "replaced",
+                    request_id,
+                })?;
+                let seq = writing.next_event();
+                let at = now();
+                writing.push(Record::Event {
+                    at,
+                    event: body.clone(),
+                    seq,
+                    turn: Some(request_id.to_owned()),
+                })?;
+                put_fact(
+                    writing,
+                    &Fact::Input(Input {
+                        turn: request_id.to_owned(),
+                        kind: InputKind::Edit {
+                            edit_id: edit_id.to_owned(),
+                        },
+                        value: raw(&prompt)?,
+                        metadata: request,
+                        hand: None,
+                        first: None,
+                    }),
+                )?;
+                writing.commit(Point::Admission).await?;
+                Ok(Guarded::Ready(Replaced::Applied(Some(logged(
+                    seq,
+                    Some(request_id),
+                    at,
+                    body,
+                )))))
             })
-            .await
+        })
+        .await
     }
 
     pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
@@ -1963,8 +2022,7 @@ impl EffectGate for OneLog {
             };
             let id = call_id.to_owned();
             let recorded = self
-                .log
-                .write_within(move |writing| {
+                .writes(move |writing| {
                     Box::pin(async move {
                         if facts::intended(writing.fold(), &id).is_some() {
                             return Ok(());
@@ -2273,8 +2331,7 @@ impl CellJournalSink for OneLogJournals {
             .update(|live| live.remove(&(session.clone(), cell_id)));
         Box::pin(async move {
             let forgotten = log
-                .log
-                .write_within(move |writing| {
+                .writes(move |writing| {
                     Box::pin(async move {
                         if let Err(error) =
                             writing.load_owners(std::slice::from_ref(&session)).await
@@ -2344,14 +2401,13 @@ impl CellJournalSink for OneLogJournals {
         let log = Arc::clone(&self.0);
         let key = stored_key(session_id, STORED_MARK);
         Box::pin(async move {
-            log.log
-                .write_within(move |writing| {
-                    Box::pin(std::future::ready(
-                        writing.push(Record::Stored { key, value: stored }),
-                    ))
-                })
-                .await
-                .map_err(|error: StoreError| error.to_string())
+            log.writes(move |writing| {
+                Box::pin(std::future::ready(
+                    writing.push(Record::Stored { key, value: stored }),
+                ))
+            })
+            .await
+            .map_err(|error: StoreError| error.to_string())
         })
     }
 
@@ -2383,7 +2439,7 @@ impl CellJournalSink for OneLogJournals {
     }
 }
 
-impl OneLogStore {
+impl ParentStore {
     fn replaced(
         log: &OneLog,
         writing: &mut Writing,
@@ -2429,7 +2485,7 @@ impl OneLogStore {
     }
 }
 
-impl StateStore for OneLogStore {
+impl StateStore for ParentStore {
     fn facts(&self) -> Option<Arc<dyn crate::durability::FactLogs>> {
         Some(Arc::new(facts::Logs(Arc::clone(&self.0))))
     }
@@ -2554,7 +2610,7 @@ impl StateStore for OneLogStore {
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
         let log = Arc::downgrade(&self.0);
         let state_id = state_id.to_owned();
-        Box::pin(self.0.log.write_within(move |writing| {
+        Box::pin(self.0.writes(move |writing| {
             Box::pin(async move {
                 let log = upgraded(&log);
                 writing.load_owners(std::slice::from_ref(&state_id)).await?;
@@ -2585,7 +2641,7 @@ impl StateStore for OneLogStore {
         let owner = owner.clone();
         let payload = payload.to_owned();
         let records = records.to_vec();
-        Box::pin(self.0.log.write_within(move |writing| {
+        Box::pin(self.0.appends(move |writing| {
             Box::pin(async move {
                 let log = upgraded(&log);
                 staging(writing, &state_id, &records).await?;
@@ -2599,7 +2655,7 @@ impl StateStore for OneLogStore {
                     &records,
                 )?;
                 if *log.durable_settles.get() {
-                    writing.commit(Point::Progress).await?;
+                    writing.commit_grouped(Point::Progress).await?;
                 }
                 Ok(revision)
             })
@@ -2624,7 +2680,7 @@ impl StateStore for OneLogStore {
         let payload = commit.payload.to_owned();
         let records = commit.records.to_vec();
         let settle = commit.settle;
-        Box::pin(self.0.log.write_within(move |writing| {
+        Box::pin(self.0.appends(move |writing| {
             Box::pin(async move {
                 let log = upgraded(&log);
                 staging(writing, &state_id, &records).await?;
@@ -2642,7 +2698,7 @@ impl StateStore for OneLogStore {
                     if !recovering && *log.deferred_settles.get() {
                         log.owed.set(true);
                     } else {
-                        writing.commit(Point::Progress).await?;
+                        writing.commit_grouped(Point::Progress).await?;
                     }
                 }
                 Ok(Committed {
@@ -2658,17 +2714,17 @@ impl StateStore for OneLogStore {
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         let state_id = state_id.to_owned();
-        Box::pin(self.0.log.write_within(move |writing| {
+        Box::pin(self.0.writes(move |writing| {
             writing.collect_unreachable(&state_id);
             Box::pin(std::future::ready(Ok(())))
         }))
     }
 
     fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(self.0.log.write_within(|writing| {
+        Box::pin(self.0.appends(|writing| {
             Box::pin(async move {
                 if writing.buffered() > 0 {
-                    writing.commit(Point::Progress).await?;
+                    writing.commit_grouped(Point::Progress).await?;
                 }
                 Ok(())
             })
@@ -2682,7 +2738,7 @@ impl StateStore for OneLogStore {
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
         let state_id = state_id.to_owned();
         let records = records.to_vec();
-        Box::pin(self.0.log.write_within(move |writing| {
+        Box::pin(self.0.writes(move |writing| {
             Box::pin(async move {
                 staging(writing, &state_id, &records).await?;
                 put(writing, &state_id, &records)?;
@@ -2691,4 +2747,3 @@ impl StateStore for OneLogStore {
         }))
     }
 }
-

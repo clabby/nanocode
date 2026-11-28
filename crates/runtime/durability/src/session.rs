@@ -329,6 +329,9 @@ enum Command {
     State {
         result: oneshot::Sender<Result<DurableState>>,
     },
+    Record {
+        result: oneshot::Sender<Result<Option<crate::catalog::SessionRecord>>>,
+    },
     LatestCheckpoint {
         result: oneshot::Sender<Result<Option<EncodedPayload>>>,
     },
@@ -523,6 +526,7 @@ impl Command {
             }
             Self::RecoverFailure { result, .. } => drop(result.send(Err(error))),
             Self::State { result } => drop(result.send(Err(error))),
+            Self::Record { result } => drop(result.send(Err(error))),
             Self::CurrentOwner { result } => drop(result.send(Err(error))),
             Self::PendingTurn { result } => drop(result.send(Err(error))),
             Self::LatestCheckpoint { result } => drop(result.send(Err(error))),
@@ -683,6 +687,45 @@ impl Seed {
             Self::Existing => None,
             Self::Described(record) | Self::New(record) => Some(record),
         }
+    }
+
+    const fn seeded(&self) -> Seeded {
+        match self {
+            Self::Existing => Seeded::Existing,
+            Self::Described(_) => Seeded::Described,
+            Self::New(_) => Seeded::New,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Seeded {
+    Existing,
+    Described,
+    New,
+}
+
+impl Seeded {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::Described => "described",
+            Self::New => "new",
+        }
+    }
+}
+
+const fn origin_label(lineage: Option<&nanocode_agent_core::Lineage>) -> &'static str {
+    match lineage {
+        None => "unrecorded",
+        Some(lineage) => match lineage.origin {
+            nanocode_agent_core::Origin::Root => "root",
+            nanocode_agent_core::Origin::Subagent => "subagent",
+            nanocode_agent_core::Origin::Fork => "fork",
+            nanocode_agent_core::Origin::SideConversation => "side_conversation",
+            nanocode_agent_core::Origin::Branch => "branch",
+            _ => "unlisted",
+        },
     }
 }
 
@@ -955,6 +998,7 @@ impl Driver {
                 drop(result.send(outcome));
             }
             Command::State { result } => drop(result.send(Ok(self.state.clone()))),
+            Command::Record { result } => drop(result.send(Ok(self.state.session().cloned()))),
             Command::LatestCheckpoint { result } => {
                 let outcome = match self.state.latest_checkpoint() {
                     Some(value) => value.load(&mut *self.store, &self.state_id).await.map(Some),
@@ -1442,7 +1486,8 @@ impl Driver {
             return false;
         }
         let operation_id = match command {
-            Command::Acquire { .. }
+            Command::Abandonable { .. }
+            | Command::Acquire { .. }
             | Command::AcquireAgent { .. }
             | Command::Append { .. }
             | Command::CommitCheckpoint { .. }
@@ -1452,6 +1497,7 @@ impl Driver {
             | Command::LoadPayload { .. }
             | Command::LoadPayloads { .. }
             | Command::PendingTurn { .. }
+            | Command::Record { .. }
             | Command::Stage { .. } => return false,
             Command::Admit { operation_id, .. }
             | Command::AdmitAutomatic {
@@ -1475,8 +1521,7 @@ impl Driver {
             | Command::RetainedSteers { operation_id, .. }
             | Command::UnfinishedOperation { operation_id, .. }
             | Command::WithdrawSteer { operation_id, .. } => operation_id,
-            Command::Abandonable { .. }
-            | Command::DiscardUnused { .. }
+            Command::DiscardUnused { .. }
             | Command::CarrySteers { .. }
             | Command::IdentifiedSteerAccepted { .. }
             | Command::PruneReceipts { .. }
@@ -1594,7 +1639,9 @@ impl Driver {
         let acquired = match acquired {
             Ok(acquired) => acquired,
             Err(_) if existed.load(Ordering::Acquire) => return Err(self.exists()),
-            Err(error @ StoreError::NotCommitted(_)) => return Err(error.into()),
+            Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
+                return Err(error.into());
+            }
             Err(error) => {
                 self.poisoned = true;
                 return Err(error.into());
@@ -2699,7 +2746,9 @@ impl Driver {
                 .await
             {
                 Ok(committed) => break committed,
-                Err(error @ StoreError::NotCommitted(_)) => return Err(error.into()),
+                Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
+                    return Err(error.into());
+                }
                 Err(error) => error,
             };
             match self
@@ -3002,6 +3051,26 @@ impl WeakDurableSession {
             outcome => outcome,
         }
     }
+
+    pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
+        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let (result, receiver) = oneshot::channel();
+        commands
+            .send(Command::Record { result }.into())
+            .await
+            .map_err(|_| Error::DriverStopped)?;
+        receive(receiver).await
+    }
+
+    pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
+        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let (result, receiver) = oneshot::channel();
+        commands
+            .send(Command::Append { write, result }.into())
+            .await
+            .map_err(|_| Error::DriverStopped)?;
+        receive(receiver).await
+    }
 }
 
 pub struct DurableSession {
@@ -3012,7 +3081,9 @@ pub struct DurableSession {
     releases: mpsc::UnboundedSender<ReleaseSignal>,
     caller_id: OwnerId,
     active_claims: AtomicUsize,
+    seeded: Seeded,
     described: Option<crate::SessionRecord>,
+    stored: Option<crate::SessionRecord>,
     preload: Arc<SwapOption<CheckpointPreload>>,
     adopted: Arc<SwapOption<crate::JournalClaim>>,
 }
@@ -3042,7 +3113,9 @@ impl Clone for DurableSession {
             releases: self.releases.clone(),
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
+            seeded: self.seeded,
             described: self.described.clone(),
+            stored: self.stored.clone(),
             preload: Arc::clone(&self.preload),
             adopted: Arc::clone(&self.adopted),
         }
@@ -3119,12 +3192,29 @@ impl DurableSession {
         terminal_receipt_limit: Option<usize>,
         record: Option<crate::SessionRecord>,
     ) -> Result<Self> {
-        let session =
+        let mut session =
             Self::prepare_shared_described(store, state_id, terminal_receipt_limit, record).await?;
         let (result, receiver) = oneshot::channel();
         session.send(Command::Acquire { result }).await?;
         receive(receiver).await?;
+        if session.described.is_none() {
+            session.stored = session.record().await?;
+        }
         Ok(session)
+    }
+
+    #[must_use]
+    pub(crate) fn stored_as(mut self, record: Option<crate::SessionRecord>) -> Self {
+        assert!(
+            record
+                .as_ref()
+                .is_none_or(|record| *record.session_id == *self.state_id),
+            "a stored session record describes its own state"
+        );
+        if self.described.is_none() {
+            self.stored = record;
+        }
+        self
     }
 
     pub async fn prepare_shared_described(
@@ -3133,6 +3223,9 @@ impl DurableSession {
         terminal_receipt_limit: Option<usize>,
         record: Option<crate::SessionRecord>,
     ) -> Result<Self> {
+        if record.as_ref().is_some_and(spawned) {
+            store.spawned(&state_id).await?;
+        }
         Self::prepare(
             store,
             state_id,
@@ -3141,7 +3234,13 @@ impl DurableSession {
         )
     }
 
-    pub(crate) fn prepare_new(store: SharedStore, record: crate::SessionRecord) -> Result<Self> {
+    pub(crate) async fn prepare_new(
+        store: SharedStore,
+        record: crate::SessionRecord,
+    ) -> Result<Self> {
+        if spawned(&record) {
+            store.spawned(&record.session_id).await?;
+        }
         Self::prepare(store, record.session_id.clone(), None, Seed::New(record))
     }
 
@@ -3165,6 +3264,7 @@ impl DurableSession {
         }
         let terminal_receipt_limit = terminal_receipt_limit.or(store.terminal_receipt_limit);
         let described = seed.record().cloned();
+        let seeded = seed.seeded();
         let subagent = described
             .as_ref()
             .filter(|record| record.lineage.origin == nanocode_agent_core::Origin::Subagent);
@@ -3218,7 +3318,9 @@ impl DurableSession {
             releases,
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
+            seeded,
             described,
+            stored: None,
             preload: Arc::default(),
             adopted: Arc::default(),
         })
@@ -3295,7 +3397,9 @@ impl DurableSession {
     }
 
     pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        Ok(self.state().await?.session().cloned())
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::Record { result }).await?;
+        receive(receiver).await
     }
 
     pub async fn open_sibling(&self, state_id: impl Into<String>) -> Result<Self> {
@@ -3327,11 +3431,24 @@ impl DurableSession {
 
     #[must_use]
     pub fn facts(&self) -> Option<Arc<dyn crate::FactLog>> {
-        let turns = self.described.as_ref().is_none_or(|record| {
-            record.lineage.parent_session_id.is_none()
-                && record.lineage.origin == nanocode_agent_core::Origin::Root
+        let logs = StateStore::facts(&self.store)?;
+        let lineage = self
+            .described
+            .as_ref()
+            .or(self.stored.as_ref())
+            .map(|record| &record.lineage);
+        let turns = crate::sim::mutated(crate::sim::Mutation::RestoredChildTakesTurns)
+            || lineage.is_none_or(|lineage| {
+                lineage.parent_session_id.is_none()
+                    && lineage.origin == nanocode_agent_core::Origin::Root
+            });
+        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+            monotonic_counter.nc.durability.sessions_prepared = 1_u64,
+            seed = self.seeded.label(),
+            turns = turns,
+            origin = origin_label(lineage)
         });
-        StateStore::facts(&self.store).map(|logs| logs.scoped(&self.state_id, turns))
+        Some(logs.scoped(&self.state_id, turns))
     }
 
     pub async fn pool(&self, mut payload: EncodedPayload) -> Result<()> {
@@ -4612,4 +4729,8 @@ fn spawn_driver(mut driver: Driver) -> Result<()> {
 fn spawn_driver(mut driver: Driver) -> Result<()> {
     nanocode_platform::spawn_local(async move { driver.run().await });
     Ok(())
+}
+
+fn spawned(record: &crate::SessionRecord) -> bool {
+    record.lineage.origin == nanocode_agent_core::Origin::Subagent
 }

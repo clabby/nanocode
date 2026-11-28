@@ -1,32 +1,50 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
     ops::Range,
     process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+mod children;
+mod moving;
 
 use nanocode::{
     backend::Prompt,
-    session_host::{LogEntry, Submission, Submitted, TurnRecord, TurnState},
+    session_host::{LogEntry, Started, Submission, Submitted, TurnRecord, TurnState},
     turnlog::{
-        OneLog, OneLogOver, Policy, ThreadCommand, ThreadPath, ThreadPaths, ThreadState,
+        OneLog, OneLogOver, Policy, ThreadCommand, ThreadLogs, ThreadPath, ThreadPaths,
+        ThreadState,
         thread_scope_sim::{self, Mutation},
     },
 };
-use nanocode_durability_core::StoreError;
-use nanocode_scope::{Resident, ScopeError, switches};
-use nanocode_turnlog::{Format, Formats, LogHost, sim as log_sim};
+use nanocode_durability_core::{
+    Digest, Fact, FactLog, FactLogs, Folded, ModelOut, StoreError, commit_fact, fold_facts,
+};
+use nanocode_scope::{Adopted, Backfilled};
+use nanocode_scope::{
+    Resident, ScopeError, sim as scope_sim, sim::Mutation as ScopeMutation, switches,
+};
+use nanocode_sync::future::{join, join_all};
+use nanocode_turnlog::{
+    CachedAt, FOLD_SNAPSHOT_KEY, Format, Formats, LogHost, SCAN_END,
+    adopt::{self, Reading},
+    sim as log_sim,
+};
 use serde_json::{Map, json};
 
 use crate::{
+    admitturns::{self, Slow},
     executor::Clock,
     rng::{FNV_OFFSET, Rng, fnv},
     threadcompat, threadlegacy,
-    threadscope::{Node, PARTS, World, driven, flag, publish, raw},
-    threadsessions::{self, Sessions},
+    threadscope::{Node, PARTS, World, driven, flag, publish, raw, reach},
+    threadsessions::{self, Sessions, Transcript},
+    wiring::Wiring,
 };
 
 const THREAD: &str = "flips";
@@ -39,8 +57,18 @@ const START_LEGACY_PPM: u64 = 500_000;
 const START_STAMPED_PPM: u64 = 500_000;
 const SESSIONS_PPM: u64 = 500_000;
 const RECENT_ROWS: usize = 1 << 16;
-const DRIVEN: [&str; 2] = ["thread_path", "row_format"];
+const DRIVEN: [&str; 3] = ["thread_path", "row_format", "child_scope"];
 const RESTARTS: u64 = 2 * ROUNDS.end;
+const QUIET_PASSES: u64 = 2;
+const RACE_PPM: u64 = 500_000;
+const RACE_READS: Range<u64> = 0..24;
+const RACE_START_PPM: u64 = 500_000;
+const SWITCHES: u64 = 2;
+const ADOPTION_PASSES: u64 = 4;
+const SNAPSHOT_PPM: u64 = 750_000;
+const SNAPSHOT_ROWS: Range<u64> = 2..8;
+const RELEASED_PPM: u64 = 500_000;
+const ROUTED_PPM: u64 = 250_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlipsMutation {
@@ -49,15 +77,51 @@ pub enum FlipsMutation {
     LegacyOpenClaims,
     ResidentDropsBlob,
     ClaimSkipsRow,
+    AdoptedServesLegacy,
+    BackfillRereadsHistory,
+    SwitchMissesTail,
+    HandedOverWrites,
+    ServedHandlesPinned,
+    AdoptionReadsHistory,
+    OverReopensLegacyWriter,
+    ClaimIgnoresSeal,
+    ChildScopeIrreversible,
+    UnroutedSpawnsOwn,
+    MixedChildRouted,
+    BackfillStopsAtBudget,
+    FacadeOnlyChildScope,
+    AdoptionRaceFails,
+    AdoptionRescans,
+    ChildKeyFullPath,
+    LegacyOpenRaceFails,
+    LegacyOpenUnbounded,
 }
 
 impl FlipsMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::FlipOffUnreadable,
         Self::LegacyOpenClaims,
         Self::ResidentDropsBlob,
         Self::ClaimSkipsRow,
+        Self::AdoptedServesLegacy,
+        Self::BackfillRereadsHistory,
+        Self::SwitchMissesTail,
+        Self::HandedOverWrites,
+        Self::ServedHandlesPinned,
+        Self::AdoptionReadsHistory,
+        Self::OverReopensLegacyWriter,
+        Self::ClaimIgnoresSeal,
+        Self::ChildScopeIrreversible,
+        Self::UnroutedSpawnsOwn,
+        Self::MixedChildRouted,
+        Self::BackfillStopsAtBudget,
+        Self::FacadeOnlyChildScope,
+        Self::AdoptionRaceFails,
+        Self::AdoptionRescans,
+        Self::ChildKeyFullPath,
+        Self::LegacyOpenRaceFails,
+        Self::LegacyOpenUnbounded,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -67,6 +131,24 @@ impl FlipsMutation {
             Self::LegacyOpenClaims => "legacy_open_claims",
             Self::ResidentDropsBlob => "resident_drops_blob",
             Self::ClaimSkipsRow => "claim_skips_row",
+            Self::AdoptedServesLegacy => "adopted_serves_legacy",
+            Self::BackfillRereadsHistory => "backfill_rereads_history",
+            Self::SwitchMissesTail => "switch_misses_tail",
+            Self::HandedOverWrites => "handed_over_writes",
+            Self::ServedHandlesPinned => "served_handles_pinned",
+            Self::AdoptionReadsHistory => "adoption_reads_history",
+            Self::OverReopensLegacyWriter => "over_reopens_legacy_writer",
+            Self::ClaimIgnoresSeal => "claim_ignores_seal",
+            Self::ChildScopeIrreversible => "child_scope_irreversible",
+            Self::UnroutedSpawnsOwn => "unrouted_spawns_own",
+            Self::MixedChildRouted => "mixed_child_routed",
+            Self::BackfillStopsAtBudget => "backfill_stops_at_budget",
+            Self::FacadeOnlyChildScope => "facade_only_child_scope",
+            Self::AdoptionRaceFails => "adoption_race_fails",
+            Self::AdoptionRescans => "adoption_rescans",
+            Self::ChildKeyFullPath => "child_key_full_path",
+            Self::LegacyOpenRaceFails => "legacy_open_race_fails",
+            Self::LegacyOpenUnbounded => "legacy_open_unbounded",
         }
     }
 
@@ -77,6 +159,43 @@ impl FlipsMutation {
             Self::LegacyOpenClaims => Mutation::LegacyOpenClaims,
             Self::ResidentDropsBlob => Mutation::ResidentDropsBlob,
             Self::ClaimSkipsRow => Mutation::ClaimSkipsRow,
+            Self::AdoptedServesLegacy => Mutation::AdoptedServesLegacy,
+            Self::BackfillRereadsHistory | Self::ChildScopeIrreversible => Mutation::None,
+            Self::SwitchMissesTail => Mutation::SwitchMissesTail,
+            Self::HandedOverWrites => Mutation::HandedOverWrites,
+            Self::ServedHandlesPinned => Mutation::ServedHandlesPinned,
+            Self::AdoptionReadsHistory => Mutation::AdoptionReadsHistory,
+            Self::OverReopensLegacyWriter => Mutation::OverReopensLegacyWriter,
+            Self::ClaimIgnoresSeal => Mutation::ClaimIgnoresSeal,
+            Self::UnroutedSpawnsOwn => Mutation::UnroutedSpawnsOwn,
+            Self::MixedChildRouted => Mutation::MixedChildRouted,
+            Self::BackfillStopsAtBudget
+            | Self::AdoptionRaceFails
+            | Self::AdoptionRescans
+            | Self::ChildKeyFullPath
+            | Self::LegacyOpenRaceFails
+            | Self::LegacyOpenUnbounded => Mutation::None,
+            Self::FacadeOnlyChildScope => Mutation::FacadeOnlyChildScope,
+        }
+    }
+
+    const fn scope(self) -> ScopeMutation {
+        match self {
+            Self::BackfillRereadsHistory => ScopeMutation::BackfillRereadsHistory,
+            Self::BackfillStopsAtBudget => ScopeMutation::BackfillStopsAtBudget,
+            _ => ScopeMutation::None,
+        }
+    }
+
+    const fn log(self) -> log_sim::Mutation {
+        match self {
+            Self::ChildScopeIrreversible => log_sim::Mutation::ChildScopeIrreversible,
+            Self::AdoptionRescans => log_sim::Mutation::AdoptionRescans,
+            Self::AdoptionRaceFails => log_sim::Mutation::AdoptionRaceFails,
+            Self::ChildKeyFullPath => log_sim::Mutation::ChildKeyFullPath,
+            Self::LegacyOpenRaceFails => log_sim::Mutation::LegacyOpenRaceFails,
+            Self::LegacyOpenUnbounded => log_sim::Mutation::LegacyOpenUnbounded,
+            _ => log_sim::Mutation::None,
         }
     }
 
@@ -108,6 +227,17 @@ pub struct FlipsStats {
     pub acked: u64,
     pub checked: u64,
     pub sessions: u64,
+    pub held: u64,
+    pub raced: u64,
+    pub resumed: u64,
+    pub races: u64,
+    pub stale: u64,
+    pub walked: u64,
+    pub reopened: u64,
+    pub refused: u64,
+    pub unmoved: u64,
+    pub bounded: u64,
+    pub missed: u64,
 }
 
 impl FlipsStats {
@@ -122,6 +252,17 @@ impl FlipsStats {
         self.acked += other.acked;
         self.checked += other.checked;
         self.sessions += other.sessions;
+        self.held += other.held;
+        self.raced += other.raced;
+        self.resumed += other.resumed;
+        self.races += other.races;
+        self.stale += other.stale;
+        self.walked += other.walked;
+        self.reopened += other.reopened;
+        self.refused += other.refused;
+        self.unmoved += other.unmoved;
+        self.bounded += other.bounded;
+        self.missed += other.missed;
     }
 }
 
@@ -147,7 +288,9 @@ impl Switched {
 
 struct Run {
     paths: Arc<Switched>,
+    policy: Policy,
     node: Node,
+    slow: Arc<Slow>,
     over: Arc<OneLogOver>,
     generation: u64,
     stamped: bool,
@@ -155,6 +298,15 @@ struct Run {
     ids: Vec<String>,
     acked: BTreeMap<String, Acked>,
     sessions: Option<Sessions>,
+    adopted: Option<Adoptions>,
+    kids: children::Kids,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Adoptions {
+    first: u64,
+    reads: u64,
+    opens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,19 +362,20 @@ fn registered(world: &World) -> bool {
     true
 }
 
-fn opened(world: &World, node: &Node, paths: &Arc<Switched>) -> Option<Arc<OneLogOver>> {
+fn opened(
+    world: &World,
+    node: &Node,
+    paths: &Arc<Switched>,
+    policy: &Policy,
+) -> Option<Arc<OneLogOver>> {
     let logs = Arc::new(
         node.logs
             .clone()
             .with_paths(Arc::clone(paths) as Arc<dyn ThreadPaths>),
     );
-    let policy = Policy {
-        restarts: RESTARTS,
-        ..Policy::default()
-    };
     let legacy = paths.path(THREAD) == ThreadPath::Legacy;
     let loads = node.logs.scopes().stats().loads;
-    match driven(world, "a flips open", OneLog::over(logs, THREAD, &policy))? {
+    match driven(world, "a flips open", OneLog::over(logs, THREAD, policy))? {
         Ok(_) if legacy && node.logs.scopes().stats().loads != loads => {
             flag(
                 &world.wrong,
@@ -384,11 +537,62 @@ fn op(rng: &mut Rng, world: &World, run: &mut Run) -> Option<()> {
     }
 }
 
+fn windowed(world: &World, adopted: &Adopted<ThreadState>) -> Option<()> {
+    let cached: Vec<Digest> = adopted
+        .state
+        .hosts()
+        .filter(|(key, _)| {
+            key.strip_prefix(FOLD_SNAPSHOT_KEY)
+                .is_some_and(|rest| rest.starts_with('\n'))
+        })
+        .filter_map(|(_, value)| serde_json::from_str::<CachedAt>(value.get()).ok())
+        .map(|at| at.blob)
+        .collect();
+    let host = world.host();
+    let opened = driven(
+        world,
+        "an old writer's open",
+        adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)),
+    )?;
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: the old writer opens the thread: {error}"),
+            );
+            return None;
+        }
+    };
+    if let Err(error) = driven(world, "the cached folds' blobs", opened.blobs(&cached))? {
+        flag(
+            &world.wrong,
+            format!("flips: the old writer reads its cached folds: {error}"),
+        );
+        return None;
+    }
+    let bound = opened.usage();
+    if adopted.rows > bound.rows || adopted.bytes > bound.bytes {
+        flag(
+            &world.wrong,
+            format!(
+                "flips: an adoption reads {} rows ({} bytes), past one old-writer open and its cached folds' blobs ({} rows, {} bytes)",
+                adopted.rows, adopted.bytes, bound.rows, bound.bytes
+            ),
+        );
+        return None;
+    }
+    Some(())
+}
+
 fn decoded(world: &World) -> Option<ThreadState> {
     let host = world.host();
     let fold = world.fold();
     match driven(world, "a flips adoption", fold.adopt(&host, THREAD))? {
-        Ok(Some(adopted)) => return Some(adopted.state),
+        Ok(Some(adopted)) => {
+            windowed(world, &adopted)?;
+            return Some(adopted.state);
+        }
         Ok(None) => {}
         Err(error) => {
             flag(
@@ -466,7 +670,7 @@ fn agree(
     let state = decoded(world)?;
     threadcompat::resident(world, THREAD, &host, &state, &run.ids, when)?;
     if run.over.path() == ThreadPath::Resident {
-        let log = match driven(world, "a flips get", run.node.logs.get(THREAD))? {
+        let log = match reach(world, &run.node, THREAD)? {
             Ok(log) => log,
             Err(error) => {
                 flag(
@@ -569,7 +773,7 @@ const fn row_format(stamped: bool) -> Format {
 }
 
 fn missed(world: &World, node: &Node) -> Option<()> {
-    let log = match driven(world, "a flips get", node.logs.get(THREAD))? {
+    let log = match reach(world, node, THREAD)? {
         Ok(log) => log,
         Err(error) => {
             flag(
@@ -627,18 +831,134 @@ fn moved(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) ->
         }
     }
     run.generation += 1;
-    let node = world.node(&format!("f{}", run.generation));
+    let (node, slow) = paced(world, &format!("f{}", run.generation));
     publish(world, std::slice::from_ref(&node));
     if crash {
         missed(world, &node)?;
     }
-    run.over = opened(world, &node, &run.paths)?;
+    run.over = opened(world, &node, &run.paths, &run.policy)?;
     run.node = node;
+    run.slow = slow;
     let lossy = crash || legacy;
     agree(world, run, lossy, "after a node moved", stats)
 }
 
+fn loaded(world: &World) -> Option<Vec<(u64, String)>> {
+    let host = world.host();
+    match driven(world, "a load of the thread", host.load(THREAD))? {
+        Ok(rows) => Some(rows),
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: a load of the thread: {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn stale(world: &World, loaded: Vec<(u64, String)>, stats: &mut FlipsStats) -> Option<()> {
+    let Some((expected, _)) = loaded.first().filter(|(_, body)| body.starts_with('s')) else {
+        return Some(());
+    };
+    let expected = *expected;
+    reopened(world, loaded.clone(), stats)?;
+    let newest = loaded_snapshot(world)?;
+    let host = world.host();
+    let opened = driven(
+        world,
+        "an adoption of an earlier load",
+        adopt::read_all(&host, THREAD, Reading::Loaded(loaded)),
+    )?;
+    match opened {
+        Ok(_) => Some(()),
+        Err(StoreError::Conflict { actual, .. }) if newest > Some(expected) => {
+            assert_eq!(
+                Some(actual),
+                newest,
+                "a raced adoption names the newest snapshot"
+            );
+            stats.stale += 1;
+            Some(())
+        }
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!(
+                    "flips: a load at snapshot {expected}, newest {newest:?}, adopts as {error}"
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn reopened(world: &World, loaded: Vec<(u64, String)>, stats: &mut FlipsStats) -> Option<()> {
+    let host = world.host();
+    let capacity = host.read_capacity();
+    let earlier = Arc::new(Slow::new(host, capacity));
+    earlier.stale_load(loaded);
+    let opened = driven(
+        world,
+        "an old writer's open over an earlier load",
+        nanocode_turnlog::legacy::open(earlier as Arc<dyn LogHost>, THREAD),
+    )?;
+    match opened {
+        Ok(_) => {
+            stats.reopened += 1;
+            Some(())
+        }
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: an old writer's open over an earlier load answers {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn walked(world: &World, stats: &mut FlipsStats) -> Option<()> {
+    let host = world.host();
+    let rows = world.rows(THREAD).len() as u64;
+    let walked = driven(world, "an adoption walking the whole history", async {
+        let adoption = adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)).await?;
+        let opened = adoption.usage().rows;
+        adoption.history(0, (), |(), _| true).await?;
+        adoption.facts_from(0, (), |(), _, _, _| {}).await?;
+        Ok::<_, StoreError>((opened, adoption.usage().rows - opened))
+    })?;
+    match walked {
+        Ok((opened, read)) if read <= rows => {
+            assert!(opened > 0, "an adoption of a written log reads rows");
+            stats.walked += 1;
+            Some(())
+        }
+        Ok((opened, read)) => {
+            flag(
+                &world.wrong,
+                format!(
+                    "flips: a history walk reads {read} rows of {rows} after an open of {opened}"
+                ),
+            );
+            None
+        }
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: an adoption walking the whole history: {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn loaded_snapshot(world: &World) -> Option<Option<u64>> {
+    Some(loaded(world)?.first().map(|(seq, _)| *seq))
+}
+
 fn round(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) -> Option<()> {
+    let before = loaded(world)?;
     submit(world, run)?;
     let ops = rng.range(OPS.start, OPS.end);
     let flip_at = rng.below(ops);
@@ -660,6 +980,9 @@ fn round(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) ->
         return None;
     }
     if run.over.path() != to {
+        backfilled(rng, world, run, stats)?;
+    }
+    if run.over.path() != to {
         flag(
             &world.wrong,
             format!(
@@ -677,7 +1000,448 @@ fn round(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) ->
         &format!("after a flip to {}", to.setting()),
         stats,
     )?;
-    sessions(rng, world, run, stats)
+    stale(world, before, stats)?;
+    walked(world, stats)?;
+    sessions(rng, world, run, stats)?;
+    children::round(rng, world, run)
+}
+
+fn paced(world: &World, name: &str) -> (Node, Arc<Slow>) {
+    let mut kept = None;
+    let node = world.node_wrapped(name, |log| {
+        let capacity = log.read_capacity();
+        let slow = Arc::new(Slow::new(log, capacity));
+        kept = Some(Arc::clone(&slow));
+        (slow as Arc<dyn LogHost>, None)
+    });
+    let slow = kept.expect("the node wraps its host once");
+    (node, slow)
+}
+
+fn head(world: &World) -> u64 {
+    world.rows(THREAD).last().map_or(0, |(seq, _)| seq + 1)
+}
+
+fn opened_rows(world: &World) -> Option<u64> {
+    let host = world.host();
+    let opened = driven(
+        world,
+        "an old writer's open",
+        adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)),
+    )?;
+    match opened {
+        Ok(opened) => Some(opened.usage().rows),
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: the old writer opens the thread: {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn bounded(
+    world: &World,
+    run: &mut Run,
+    read: u64,
+    from: u64,
+    stats: &mut FlipsStats,
+) -> Option<()> {
+    let Some(adoptions) = run.adopted.as_mut() else {
+        run.adopted = Some(Adoptions {
+            first: from,
+            reads: 0,
+            opens: 0,
+        });
+        return Some(());
+    };
+    adoptions.reads += read;
+    adoptions.opens += opened_rows(world)?;
+    let written = head(world).saturating_sub(adoptions.first);
+    let bound = ADOPTION_PASSES * (adoptions.opens + written);
+    if adoptions.reads > bound {
+        flag(
+            &world.wrong,
+            format!(
+                "flips: the thread's adoptions after its first read {} rows, past {ADOPTION_PASSES} passes over one old-writer open each ({} rows) and the {written} rows written since the first",
+                adoptions.reads, adoptions.opens
+            ),
+        );
+        return None;
+    }
+    stats.bounded += 1;
+    Some(())
+}
+
+enum Raced {
+    Submitted(String, Result<Submitted, StoreError>),
+    Started(Result<Option<Started>, StoreError>),
+}
+
+fn raced(rng: &mut Rng, world: &World, run: &mut Run) -> Option<Backfilled> {
+    let late_ms = rng.range(RACE_READS.start, RACE_READS.end) * admitturns::READ_MS;
+    let queued = live(run, rng, TurnState::Queued).filter(|_| rng.chance(RACE_START_PPM));
+    let id = format!("r{}", run.turns);
+    run.turns += 1;
+    let submission = Submission {
+        request_id: id.clone(),
+        prompt: Prompt::new(format!("raced turn {id}")),
+        hand: None,
+        metadata: raw(&json!(null)),
+    };
+    let scopes = run.node.logs.scopes();
+    let over = Arc::clone(&run.over);
+    run.slow.paced(true);
+    let raced = driven(
+        world,
+        "a backfill raced by the old writer",
+        join(scopes.backfill(), async {
+            nanocode_platform::sleep(Duration::from_millis(late_ms)).await;
+            match &queued {
+                Some(queued) => Raced::Started(over.start(queued).await),
+                None => Raced::Submitted(id, over.submit(&submission).await),
+            }
+        }),
+    );
+    run.slow.paced(false);
+    let (passed, wrote) = raced?;
+    match wrote {
+        Raced::Submitted(id, Ok(Submitted::Accepted { record, .. })) => {
+            run.ids.push(id);
+            acked(run, &record, true);
+        }
+        Raced::Submitted(id, Ok(answer)) => {
+            flag(
+                &world.wrong,
+                format!("flips: a raced turn {id} is answered {answer:?}"),
+            );
+            return None;
+        }
+        Raced::Started(Ok(Some(started))) => acked(run, &started.record, false),
+        Raced::Started(Ok(None)) => {}
+        Raced::Submitted(_, Err(error)) | Raced::Started(Err(error)) => {
+            failed(world, run, "a raced write", &error);
+            return None;
+        }
+    }
+    Some(passed)
+}
+
+const STORM_PPM: u64 = 750_000;
+const CLAIM_RACE_PPM: u64 = 500_000;
+const STORM_TURNS: Range<u64> = 1..4;
+const STORM_BESIDE: Range<u64> = 0..4;
+const STORM_STEP_READS: Range<u64> = 0..8;
+
+type Stormed = Result<Vec<(TurnRecord, bool)>, String>;
+
+struct Storm {
+    over: Arc<OneLogOver>,
+    facts: Arc<dyn FactLogs>,
+    id: String,
+    late_ms: u64,
+    step_ms: u64,
+}
+
+async fn storm_fact(
+    scoped: &dyn FactLog,
+    fold: Folded<Transcript>,
+    id: &str,
+) -> Result<Folded<Transcript>, String> {
+    let fact = Fact::ModelOut(ModelOut {
+        turn: id.to_owned(),
+        response: raw(&json!(format!("storm {id}"))),
+    });
+    commit_fact(scoped, fold, fact)
+        .await
+        .map(|(fold, _)| fold)
+        .map_err(|error| format!("a session fact of {id} answers {error}"))
+}
+
+async fn storm_turn(storm: Storm) -> Stormed {
+    let Storm {
+        over,
+        facts,
+        id,
+        late_ms,
+        step_ms,
+    } = storm;
+    let step = Duration::from_millis(step_ms);
+    nanocode_platform::sleep(Duration::from_millis(late_ms)).await;
+    let scoped = facts.scoped(&format!("storm.{id}"), false);
+    let mut fold = fold_facts::<Transcript>(&*scoped)
+        .await
+        .map_err(|error| format!("the session fold of {id} answers {error}"))?;
+    let submission = Submission {
+        request_id: id.clone(),
+        prompt: Prompt::new(format!("storm turn {id}")),
+        hand: None,
+        metadata: raw(&json!(null)),
+    };
+    let mut acked = Vec::new();
+    match over.submit(&submission).await {
+        Ok(Submitted::Accepted { record, .. }) => acked.push((record, true)),
+        answer => return Err(format!("a submit of {id} answers {answer:?}")),
+    }
+    nanocode_platform::sleep(step).await;
+    match over.start(&id).await {
+        Ok(Some(started)) => acked.push((started.record, false)),
+        answer => return Err(format!("a start of {id} answers {answer:?}")),
+    }
+    fold = storm_fact(&*scoped, fold, &id).await?;
+    nanocode_platform::sleep(step).await;
+    let entry = LogEntry {
+        request_id: Some(id.clone()),
+        event: raw(&json!({ "type": "storm", "turn": id })),
+    };
+    over.append(&[entry])
+        .await
+        .map_err(|error| format!("an append to {id} answers {error}"))?;
+    drop(storm_fact(&*scoped, fold, &id).await?);
+    nanocode_platform::sleep(step).await;
+    match over.finish(&id, TurnState::Completed, &Map::new()).await {
+        Ok(Some((record, _))) => acked.push((record, true)),
+        answer => return Err(format!("a finish of {id} answers {answer:?}")),
+    }
+    Ok(acked)
+}
+
+async fn storm_stale(old: Arc<OneLog>, id: String, late_ms: u64) -> Stormed {
+    nanocode_platform::sleep(Duration::from_millis(late_ms)).await;
+    let submission = Submission {
+        request_id: id.clone(),
+        prompt: Prompt::new(format!("stale turn {id}")),
+        hand: None,
+        metadata: raw(&json!(null)),
+    };
+    match old.submit(&submission).await {
+        Ok(Submitted::Accepted { record, .. }) => Ok(vec![(record, true)]),
+        Err(StoreError::Fenced) => Ok(Vec::new()),
+        answer => Err(format!(
+            "a submit of {id} through a held old writer answers {answer:?}"
+        )),
+    }
+}
+
+async fn storm_beside(logs: Arc<ThreadLogs>, policy: Policy, late_ms: u64) -> Stormed {
+    nanocode_platform::sleep(Duration::from_millis(late_ms)).await;
+    let over = OneLog::over(logs, THREAD, &policy)
+        .await
+        .map_err(|error| format!("a beside open answers {error}"))?;
+    over.pending()
+        .await
+        .map_err(|error| format!("a beside pending read answers {error}"))?;
+    Ok(Vec::new())
+}
+
+fn stormed(rng: &mut Rng, world: &World, run: &mut Run) -> Option<Backfilled> {
+    let logs = Arc::new(
+        run.node
+            .logs
+            .clone()
+            .with_paths(Arc::clone(&run.paths) as Arc<dyn ThreadPaths>),
+    );
+    let mut tasks: Vec<std::pin::Pin<Box<dyn Future<Output = Stormed> + '_>>> = Vec::new();
+    for _ in 0..rng.range(STORM_TURNS.start, STORM_TURNS.end) {
+        let states = match driven(world, "a storm state store", run.over.states())? {
+            Ok(states) => states,
+            Err(error) => {
+                failed(world, run, "a storm state store", &error);
+                return None;
+            }
+        };
+        let Some(facts) = states.facts() else {
+            flag(
+                &world.wrong,
+                "flips: the state store offers no fact log".to_owned(),
+            );
+            return None;
+        };
+        let id = format!("s{}", run.turns);
+        run.turns += 1;
+        run.ids.push(id.clone());
+        let late_ms = rng.range(RACE_READS.start, RACE_READS.end) * admitturns::READ_MS;
+        let step_ms = rng.range(STORM_STEP_READS.start, STORM_STEP_READS.end) * admitturns::READ_MS;
+        tasks.push(Box::pin(storm_turn(Storm {
+            over: Arc::clone(&run.over),
+            facts,
+            id,
+            late_ms,
+            step_ms,
+        })));
+    }
+    if let Some(old) = run.over.legacy() {
+        let id = format!("h{}", run.turns);
+        run.turns += 1;
+        let late_reads = RACE_READS.end + 3 * STORM_STEP_READS.end;
+        let late_ms = rng.range(RACE_READS.end, late_reads) * admitturns::READ_MS;
+        tasks.push(Box::pin(storm_stale(old, id, late_ms)));
+    }
+    for _ in 0..rng.range(STORM_BESIDE.start, STORM_BESIDE.end) {
+        let late_ms = rng.range(RACE_READS.start, RACE_READS.end) * admitturns::READ_MS;
+        tasks.push(Box::pin(storm_beside(
+            Arc::clone(&logs),
+            run.policy.clone(),
+            late_ms,
+        )));
+    }
+    let scopes = run.node.logs.scopes();
+    run.slow.paced(true);
+    let raced = driven(
+        world,
+        "a backfill raced by concurrent commands",
+        join(scopes.backfill(), join_all(tasks)),
+    );
+    run.slow.paced(false);
+    let (passed, answers) = raced?;
+    for answer in answers {
+        match answer {
+            Ok(records) => {
+                for (record, durable) in records {
+                    if !run.ids.contains(&record.request_id) {
+                        run.ids.push(record.request_id.clone());
+                    }
+                    acked(run, &record, durable);
+                }
+            }
+            Err(error) => {
+                flag(
+                    &world.wrong,
+                    format!("flips: a command racing a backfill on one thread: {error}"),
+                );
+                return None;
+            }
+        }
+    }
+    Some(passed)
+}
+
+fn passes(
+    rng: &mut Rng,
+    world: &World,
+    run: &mut Run,
+    race: bool,
+    storm: bool,
+    stats: &mut FlipsStats,
+) -> Option<()> {
+    let mut passes = QUIET_PASSES + u64::from(race);
+    let mut pass = 0;
+    let mut idle = false;
+    while pass < passes {
+        pass += 1;
+        if !run.node.logs.scopes().adopting(THREAD) {
+            flag(
+                &world.wrong,
+                "flips: the facade serves legacy on the resident path with no backfill queued"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let before = run.node.logs.scopes().stats().usage.adopt.rows;
+        let from = head(world);
+        let plain = pass > 1 || !race;
+        let passed = if storm && pass == 1 {
+            stormed(rng, world, run)?
+        } else if race && pass == 1 {
+            raced(rng, world, run)?
+        } else {
+            driven(world, "a flips backfill", run.node.logs.scopes().backfill())?
+        };
+        let claimed =
+            passed.adopted + passed.resumed + passed.raced + passed.current + passed.dropped > 0
+                || !passed.failed.is_empty();
+        if idle && !claimed && run.node.logs.scopes().adopting(THREAD) {
+            flag(
+                &world.wrong,
+                format!(
+                    "flips: backfill pass {pass} claims nothing while the thread stays queued and quiet since the pass before"
+                ),
+            );
+            return None;
+        }
+        idle = plain && !claimed;
+        if let Some((scope, error)) = passed.failed.first() {
+            flag(
+                &world.wrong,
+                format!("flips: the backfill of {scope} fails: {error}"),
+            );
+            return None;
+        }
+        let read = run.node.logs.scopes().stats().usage.adopt.rows - before;
+        if passed.adopted + passed.resumed + passed.raced > 0 {
+            bounded(world, run, read, from, stats)?;
+        }
+        if passed.resumed > 0 {
+            stats.resumed += 1;
+            stats.raced += u64::from(race && pass == 1);
+            passes = pass + QUIET_PASSES;
+        }
+        if passed.raced > 0 {
+            stats.races += 1;
+            passes = pass + QUIET_PASSES;
+        }
+        if passed.adopted > 0 {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn switched(world: &World, run: &Run, claim: bool) -> Option<Result<Vec<TurnRecord>, StoreError>> {
+    let Some(old) = run.over.legacy().filter(|_| claim) else {
+        return driven(world, "a flips read after its backfill", run.over.pending());
+    };
+    let sealed = thread_scope_sim::sealed_claims();
+    let held = Duration::from_millis(admitturns::READ_MS);
+    let ((), (claimed, read)) = driven(
+        world,
+        "a claim racing the switch after a backfill",
+        join(
+            thread_scope_sim::held(&old, held),
+            join(thread_scope_sim::claimed(&old), run.over.pending()),
+        ),
+    )?;
+    let landed = thread_scope_sim::sealed_claims() - sealed;
+    if landed > 0 {
+        flag(
+            &world.wrong,
+            format!(
+                "flips: {landed} claim rows landed through an old writer after the switch sealed it"
+            ),
+        );
+        return None;
+    }
+    match claimed {
+        Ok(()) | Err(StoreError::Fenced) => Some(read),
+        Err(error) => Some(Err(error)),
+    }
+}
+
+fn backfilled(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) -> Option<()> {
+    stats.held += 1;
+    let race = rng.chance(RACE_PPM);
+    let storm = race && rng.chance(STORM_PPM);
+    let claim = rng.chance(CLAIM_RACE_PPM);
+    for round in 0..SWITCHES {
+        passes(
+            rng,
+            world,
+            run,
+            race && round == 0,
+            storm && round == 0,
+            stats,
+        )?;
+        if let Err(error) = switched(world, run, claim && round == 0)? {
+            failed(world, run, "the read after a backfill", &error);
+            return None;
+        }
+        if run.over.path() == ThreadPath::Resident {
+            break;
+        }
+        stats.missed += 1;
+    }
+    Some(())
 }
 
 fn sessions(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats) -> Option<()> {
@@ -685,14 +1449,16 @@ fn sessions(rng: &mut Rng, world: &World, run: &mut Run, stats: &mut FlipsStats)
         return Some(());
     };
     if run.over.path() == ThreadPath::Resident
-        && let Some(Ok(log)) = driven(world, "a flips get", run.node.logs.get(THREAD))
+        && let Some(Ok(log)) = reach(world, &run.node, THREAD)
         && let Some(state) = log.state()
         && let Err(error) = threadsessions::held(&state, THREAD, &sessions)
+            .and_then(|_| threadsessions::kept(&state, THREAD, &world.rows(THREAD)))
     {
         flag(&world.wrong, format!("flips: {error}"));
         return None;
     }
-    let states = match driven(world, "a flips state store", run.over.states())? {
+    let wired = children::wired(&run.over, run.kids.wiring());
+    let states = match driven(world, "a flips state store", wired)? {
         Ok(states) => states,
         Err(error) => {
             failed(world, run, "the state store", &error);
@@ -763,12 +1529,22 @@ fn started(rng: &mut Rng, world: &World) -> Option<Run> {
     let paths = Arc::new(Switched(AtomicBool::new(rng.chance(START_LEGACY_PPM))));
     let stamped = rng.chance(START_STAMPED_PPM);
     log_sim::force(Some(row_format(stamped)));
-    let node = world.node("f0");
+    let (node, slow) = paced(world, "f0");
     publish(world, std::slice::from_ref(&node));
-    let over = opened(world, &node, &paths)?;
+    let snapshot_rows = rng
+        .chance(SNAPSHOT_PPM)
+        .then(|| rng.range(SNAPSHOT_ROWS.start, SNAPSHOT_ROWS.end) as usize);
+    let policy = Policy {
+        restarts: RESTARTS,
+        snapshot_rows,
+        ..Policy::default()
+    };
+    let over = opened(world, &node, &paths, &policy)?;
     Some(Run {
         paths,
+        policy,
         node,
+        slow,
         over,
         generation: 0,
         stamped,
@@ -776,6 +1552,8 @@ fn started(rng: &mut Rng, world: &World) -> Option<Run> {
         ids,
         acked: BTreeMap::new(),
         sessions,
+        adopted: None,
+        kids: children::Kids::default(),
     })
 }
 
@@ -794,11 +1572,22 @@ fn seeded(seed: u64, mutation: FlipsMutation, time: &Arc<Clock>) -> Outcome {
     };
     let world = crate::threadscope::world(&mut rng, time).keeping(RECENT_ROWS);
     let rounds = rng.range(ROUNDS.start, ROUNDS.end);
-    let shape = format!("rounds={rounds}");
+    let wiring = Wiring::drawn(
+        &mut Rng::derive(seed, "flips-wiring"),
+        Wiring::Routed,
+        ROUTED_PPM,
+    );
+    let shape = format!("rounds={rounds} wiring={}", wiring.name());
     thread_scope_sim::mutate(mutation.mutation());
+    scope_sim::mutate(mutation.scope());
+    log_sim::mutate(mutation.log());
+    let released = Rng::derive(seed, "flips-layouts").chance(RELEASED_PPM);
+    log_sim::release_layouts(released);
     if registered(&world)
         && let Some(mut run) = started(&mut rng, &world)
     {
+        run.kids.release(released);
+        run.kids.wire(wiring);
         for _ in 0..rounds {
             if round(&mut rng, &world, &mut run, &mut stats).is_none() {
                 break;
@@ -806,7 +1595,14 @@ fn seeded(seed: u64, mutation: FlipsMutation, time: &Arc<Clock>) -> Outcome {
         }
         stats.acked += run.acked.len() as u64;
     }
+    crate::factsreads::checked(seed, &world);
+    if world.wrong.read(Option::is_none) {
+        moving::checked(seed, &world, &mut stats);
+    }
     thread_scope_sim::mutate(Mutation::None);
+    scope_sim::mutate(ScopeMutation::None);
+    log_sim::mutate(log_sim::Mutation::None);
+    log_sim::release_layouts(false);
     log_sim::force(None);
     publish(&world, &[]);
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
@@ -861,6 +1657,7 @@ pub fn replay(seed: u64, mutation: FlipsMutation) -> String {
         command.push_str(" --mutation ");
         command.push_str(mutation.name());
     }
+    command.push_str(&Wiring::flag());
     command
 }
 

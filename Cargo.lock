@@ -327,6 +327,7 @@ dependencies = [
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
+ "nanocode-tempo",
  "nanocode-tls",
  "nanocode-url",
  "serde",
@@ -1455,6 +1456,7 @@ name = "nanocode-tui"
 version = "0.7.0"
 dependencies = [
  "memchr",
+ "nanocode-digest",
  "nanocode-executor",
  "nanocode-sync",
  "nanocode-sys",
@@ -1467,6 +1469,7 @@ name = "nanocode-turnlog"
 version = "0.7.0"
 dependencies = [
  "nanocode-compression",
+ "nanocode-digest",
  "nanocode-durability-core",
  "nanocode-partitions",
  "nanocode-platform",

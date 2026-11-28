@@ -10,7 +10,7 @@ use nanocode_agent_core::{
 };
 use nanocode_backend_antigravity_client::{ClientError, Content, FunctionCall, Part, Reply};
 use nanocode_backend_antigravity_tools::{
-    NAMES, Outcome, REMINDER, local_timestamp, system_message, with_header,
+    Outcome, REMINDER, local_timestamp, system_message, with_header,
 };
 use nanocode_durability::{BeginStep, EncodedPayload, OwnerWrite, StepRecovery, agent_error};
 use nanocode_http::layer::origin::Origin;
@@ -176,6 +176,12 @@ impl State {
 }
 
 impl Inner {
+    pub(crate) fn mark_steps(&self, state: &mut State) {
+        if !crate::sim::mutated(crate::sim::Mutation::NestedStepsForgotten) {
+            state.step = state.step.max(self.config.steps.current());
+        }
+    }
+
     pub(crate) fn origin(&self, context: Option<Arc<str>>) -> Origin {
         if crate::sim::mutated(crate::sim::Mutation::OriginMissing) {
             return Origin::default();
@@ -249,13 +255,24 @@ impl Inner {
         let mut first_output = None;
         let mut on_part = |part: &Part| {
             first_event.get_or_insert_with(|| nanos(started));
-            if let Some(text) = part.text.as_deref().filter(|_| !part.is_thought()) {
-                first_output.get_or_insert_with(|| nanos(started));
-                emit(
-                    events,
-                    AgentEventKind::AssistantDelta,
-                    json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
-                );
+            match (part.text.as_deref(), part.is_thought()) {
+                (Some(text), true) if !text.is_empty() => {
+                    first_output.get_or_insert_with(|| nanos(started));
+                    emit(
+                        events,
+                        AgentEventKind::ReasoningSummaryDelta,
+                        json!({"model_call_index": call, "text": text}),
+                    );
+                }
+                (Some(text), false) if !text.is_empty() => {
+                    first_output.get_or_insert_with(|| nanos(started));
+                    emit(
+                        events,
+                        AgentEventKind::AssistantDelta,
+                        json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
+                    );
+                }
+                _ => {}
             }
         };
         let reply = config
@@ -465,10 +482,12 @@ impl Inner {
         args: &Value,
         step: u64,
         context: ToolContext<'_>,
+        events: &AgentEventPublisher,
+        model_call_index: u64,
     ) -> (&'static str, String) {
         let created = Self::now();
         let engine = &self.config.engine;
-        if NAMES.contains(&name) {
+        if self.config.nano.handles_builtin(name) {
             return match engine.call(name, args, step).await {
                 Outcome::Output(body) => {
                     let full = with_header(created, Self::now(), &body);
@@ -487,7 +506,13 @@ impl Inner {
                 format!("Encountered error in tool validation: tool {name:?} not found"),
             );
         }
-        match self.config.nano.call(name, args, context).await {
+        match self
+            .config
+            .nano
+            .call(name, args, context, events, model_call_index)
+            .await
+        {
+            Ok(body) if self.config.nano.is_code_mode(name) => ("output", body),
             Ok(body) => {
                 let full = with_header(created, Self::now(), &body);
                 ("output", engine.finish_output(name, step, &full).await)
@@ -809,7 +834,13 @@ impl Inner {
             .map(|content| crate::record::call_ids(id, call_index, &content.parts))
             .unwrap_or_default();
         for (index, call) in calls.iter().enumerate().skip(start) {
-            state.step += 1;
+            state.step = match crate::sim::mutated(crate::sim::Mutation::StepsUnreserved) {
+                true => {
+                    self.config.steps.raise(state.step + 1);
+                    state.step + 1
+                }
+                false => self.config.steps.next_after(state.step),
+            };
             let call_id = ids[index].clone();
             let recover = recovering && index == start;
             let settled = match recover {
@@ -829,10 +860,13 @@ impl Inner {
                         json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
                     );
                     self.fact_intent(id, &call_id, &call.name).await?;
-                    self.execute(&call.name, &call.args, state.step, context)
-                        .await
+                    self.execute(
+                        &call.name, &call.args, state.step, context, events, call_index,
+                    )
+                    .await
                 }
             };
+            self.mark_steps(state);
             self.fact_result(&call_id, key, &body).await?;
             emit(
                 events,

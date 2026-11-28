@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use nanocode_sync::{OrdMap, OrdSet, Vector};
 use nanocode_turnlog::{
-    ArmedWake, CachedAt, Checkpoint, EffectClass, Event, FOLD_SNAPSHOT_KEY, Hold, OpenCall, Outcome, Phase,
-    Record, Recovered, Retry, SNAPSHOT_RATIO, Status, Turn, apply_patch, cache_key, input_digest,
-    internal_host,
+    ArmedWake, CachedAt, Checkpoint, EffectClass, Event, FOLD_SNAPSHOT_KEY, Hold, OpenCall,
+    Outcome, Phase, Record, Recovered, Retry, SNAPSHOT_RATIO, Status, Turn, apply_patch, cache_key,
+    input_digest, internal_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -69,8 +69,14 @@ pub struct Moved {
 
 impl Moved {
     fn new(filter: FinishedFilter) -> Self {
-        assert!(filter.bytes > 0, "a finished turn filter holds at least one byte");
-        assert!(filter.hashes > 0, "a finished turn filter sets at least one bit per turn");
+        assert!(
+            filter.bytes > 0,
+            "a finished turn filter holds at least one byte"
+        );
+        assert!(
+            filter.hashes > 0,
+            "a finished turn filter sets at least one bit per turn"
+        );
         Self {
             turns: 0,
             below: 0,
@@ -83,7 +89,20 @@ impl Moved {
         let digest = nanocode_digest::blake3(id.as_bytes());
         let (low, high) = digest.as_bytes().split_at(8);
         let low = u64::from_le_bytes(low.try_into().expect("a digest holds eight bytes"));
-        let high = u64::from_le_bytes(high[..8].try_into().expect("a digest holds sixteen bytes")) | 1;
+        let high = u64::from_le_bytes(high[..8].try_into().expect("a digest holds sixteen bytes"));
+        self.spread(low, high)
+    }
+
+    fn tag_positions(&self, tag: u128) -> impl Iterator<Item = (usize, u8)> + use<> {
+        let bytes = tag.to_le_bytes();
+        let (low, high) = bytes.split_at(8);
+        let low = u64::from_le_bytes(low.try_into().expect("a tag holds eight bytes"));
+        let high = u64::from_le_bytes(high.try_into().expect("a tag holds sixteen bytes"));
+        self.spread(low, high)
+    }
+
+    fn spread(&self, low: u64, high: u64) -> impl Iterator<Item = (usize, u8)> + use<> {
+        let high = high | 1;
         let bits = self.bits.len() as u64 * 8;
         (0..u64::from(self.hashes)).map(move |at| {
             let bit = low.wrapping_add(at.wrapping_mul(high)) % bits;
@@ -97,11 +116,26 @@ impl Moved {
             .all(|(byte, mask)| self.bits[byte] & mask != 0)
     }
 
+    #[must_use]
+    pub fn may_hold_tag(&self, tag: u128) -> bool {
+        self.tag_positions(tag)
+            .all(|(byte, mask)| self.bits[byte] & mask != 0)
+    }
+
     fn insert(&mut self, id: &str, row: u64) {
         let positions: Vec<(usize, u8)> = self.positions(id).collect();
+        self.set(&positions, row);
+    }
+
+    fn insert_tag(&mut self, tag: u128, row: u64) {
+        let positions: Vec<(usize, u8)> = self.tag_positions(tag).collect();
+        self.set(&positions, row);
+    }
+
+    fn set(&mut self, positions: &[(usize, u8)], row: u64) {
         let bits = Arc::make_mut(&mut self.bits);
         for (byte, mask) in positions {
-            bits[byte] |= mask;
+            bits[*byte] |= mask;
         }
         self.turns += 1;
         self.below = self.below.max(row + 1);
@@ -113,6 +147,7 @@ pub struct Probing {
     pub request_id: String,
     pub from: u64,
     pub to: u64,
+    pub legacy: Option<Legacy>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +190,7 @@ pub struct ThreadState {
     pub(crate) uncached: OrdMap<Arc<str>, u64>,
     pub(crate) logging: OrdMap<Arc<str>, u64>,
     pub(crate) blobs: Vector<Digest>,
+    pub(crate) cache_only: OrdSet<Digest>,
     pub(crate) generation: u64,
     pub(crate) row: u64,
 }
@@ -198,7 +234,9 @@ impl ThreadState {
         let Some(moved) = &self.moved else {
             return Found::Absent;
         };
-        if super::sim::mutated(super::sim::Mutation::AdmissionSkipsHistory) || !moved.may_hold(id) {
+        let held = moved.may_hold(id)
+            || (self.legacy.is_some() && moved.may_hold_tag(nanocode_turnlog::tag(id)));
+        if super::sim::mutated(super::sim::Mutation::AdmissionSkipsHistory) || !held {
             return Found::Absent;
         }
         match probes.get(id) {
@@ -209,6 +247,7 @@ impl ThreadState {
                 request_id: id.to_owned(),
                 from: self.legacy.map_or(0, |legacy| legacy.next),
                 to: moved.below,
+                legacy: self.legacy,
             }),
         }
     }
@@ -216,6 +255,40 @@ impl ThreadState {
     #[must_use]
     pub const fn moved(&self) -> Option<&Moved> {
         self.moved.as_ref()
+    }
+
+    pub(crate) fn retired_below(&mut self, tag: u128, below: u64, filter: FinishedFilter) {
+        assert!(below > 0, "a retired turn lies in the history below a row");
+        self.moved
+            .get_or_insert_with(|| Moved::new(filter))
+            .insert_tag(tag, below - 1);
+    }
+
+    pub(crate) fn moved_below(&mut self, id: &str, below: u64, filter: FinishedFilter) {
+        assert!(below > 0, "a turn moves into the history below a row");
+        assert!(
+            !self.turns.contains_key(id),
+            "a turn moves into the history only while it is not resident"
+        );
+        self.moved
+            .get_or_insert_with(|| Moved::new(filter))
+            .insert(id, below - 1);
+    }
+
+    pub(crate) fn seeded(&mut self, turn: Turn) {
+        let id: Arc<str> = Arc::from(turn.id.as_str());
+        assert!(
+            self.turns.is_empty(),
+            "a probe seeds its trace with at most one turn"
+        );
+        self.admitted.insert(turn.first, Arc::clone(&id));
+        self.turns.insert(id, Arc::new(turn));
+    }
+
+    pub fn hosts(&self) -> impl Iterator<Item = (&str, &RawValue)> {
+        self.hosts
+            .iter()
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
     }
 
     pub fn traced(&mut self, record: &Record, row: u64, id: &str) -> Result<(), StoreError> {
@@ -275,7 +348,9 @@ impl ThreadState {
 
     #[must_use]
     pub fn next_event(&self) -> u64 {
-        self.last_event.max(self.reserved.map_or(0, |reserved| reserved.seq)) + 1
+        self.last_event
+            .max(self.reserved.map_or(0, |reserved| reserved.seq))
+            + 1
     }
 
     #[must_use]
@@ -328,6 +403,83 @@ impl ThreadState {
     #[must_use]
     pub fn blob_body(&self, digest: &Digest) -> Option<&str> {
         self.stored(digest.key().as_str())
+    }
+
+    pub fn stored_values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.stored
+            .iter()
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
+    }
+
+    pub(crate) fn blob_known(&self, digest: &Digest) -> bool {
+        self.blobs.iter().any(|known| known == digest)
+    }
+
+    fn cached_blob(value: &RawValue) -> Option<Digest> {
+        serde_json::from_str::<CachedAt>(value.get())
+            .ok()
+            .map(|at| at.blob)
+    }
+
+    fn folds_name(&self, digest: &Digest) -> bool {
+        self.hosts
+            .iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(FOLD_SNAPSHOT_KEY)
+                    .is_some_and(|rest| rest.starts_with('\n'))
+            })
+            .any(|(_, value)| Self::cached_blob(value).as_ref() == Some(digest))
+    }
+
+    fn named_by_values(&mut self, fact: &StoredFact) {
+        if self.cache_only.is_empty() {
+            return;
+        }
+        let blobs = &self.blobs;
+        let cache_only = &mut self.cache_only;
+        let named: Result<_, std::convert::Infallible> = fact.try_map(
+            |value| {
+                if let Value::Blob(blob) = value
+                    && let Some(digest) = blobs.get(blob.index() as usize)
+                {
+                    cache_only.remove(digest);
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        let Ok(_) = named;
+    }
+
+    fn recached(&mut self, state: &str, replaced: Option<Digest>, value: &RawValue) {
+        let Some(blob) = Self::cached_blob(value) else {
+            return;
+        };
+        let fresh = self.facts.back().is_some_and(|kept| {
+            matches!(&kept.fact, Fact::Marker(Marker::Blob { digest, .. }) if *digest == blob)
+        });
+        if fresh {
+            self.cache_only.insert(blob);
+        }
+        let Some(replaced) = replaced.filter(|replaced| *replaced != blob) else {
+            return;
+        };
+        if !self.cache_only.contains(&replaced)
+            || self.folds_name(&replaced)
+            || super::sim::mutated(super::sim::Mutation::ReplacedFoldKept)
+        {
+            return;
+        }
+        self.cache_only.remove(&replaced);
+        let dropped = self.stored.remove(replaced.key().as_str());
+        assert!(
+            dropped.is_some(),
+            "the cached fold of {state} replaced a fold whose body the thread held"
+        );
+        assert!(
+            self.blob_body(&replaced).is_none(),
+            "a replaced fold's body leaves the thread"
+        );
     }
 
     pub(crate) fn index_blob(&mut self, fact: &StoredFact) {
@@ -520,7 +672,10 @@ impl ThreadState {
             put("end", &(row, id.as_ref()));
         }
         if let Some(moved) = &self.moved {
-            put("moved", &(moved.turns, moved.below, moved.hashes, moved.bits.as_ref()));
+            put(
+                "moved",
+                &(moved.turns, moved.below, moved.hashes, moved.bits.as_ref()),
+            );
         }
         put("last_event", &self.last_event);
         put("reserved", &self.reserved);
@@ -537,6 +692,9 @@ impl ThreadState {
         }
         for digest in self.blobs.iter() {
             put("blob", digest);
+        }
+        for digest in self.cache_only.iter() {
+            put("cache_only", digest);
         }
         for ((session, cell), updates) in self.cells.iter() {
             put("cell", &(session.as_ref(), cell, updates));
@@ -620,7 +778,10 @@ impl ThreadState {
     }
 
     fn forget_before(&mut self, seq: u64, recent_rows: usize) {
-        assert!(recent_rows > 0, "a thread keeps the events of at least its last row");
+        assert!(
+            recent_rows > 0,
+            "a thread keeps the events of at least its last row"
+        );
         if super::sim::mutated(super::sim::Mutation::KeepAllEvents) {
             return;
         }
@@ -635,7 +796,11 @@ impl ThreadState {
     }
 
     pub(crate) fn weighed(&self) -> usize {
-        let events: usize = self.events.iter().map(|kept| kept.event.event.get().len()).sum();
+        let events: usize = self
+            .events
+            .iter()
+            .map(|kept| kept.event.event.get().len())
+            .sum();
         let facts = self.facts.len() * std::mem::size_of::<KeptFact>();
         let turns: usize = self
             .turns
@@ -876,6 +1041,7 @@ impl ThreadState {
             )));
         }
         self.lower(seq, fact, state, row)?;
+        self.named_by_values(fact);
         self.index_blob(fact);
         if let Some(state) = state {
             self.logged(state, seq);
@@ -1087,14 +1253,16 @@ impl ThreadState {
         if key == RESERVED_KEY {
             return self.reserve(value);
         }
+        let replaced = self.hosts.insert(Arc::from(key), value.to_owned());
         if let Some(state) = key
             .strip_prefix(FOLD_SNAPSHOT_KEY)
             .and_then(|rest| rest.strip_prefix('\n'))
         {
             self.uncached.remove(state);
             self.cached.insert(Arc::from(state), row);
+            let replaced = replaced.as_deref().and_then(Self::cached_blob);
+            self.recached(state, replaced, value);
         }
-        self.hosts.insert(Arc::from(key), value.to_owned());
         Ok(())
     }
 

@@ -9,6 +9,7 @@ mod formats;
 mod hold;
 mod host;
 mod image;
+mod layouts;
 pub mod legacy;
 pub mod parted;
 mod patch;
@@ -34,10 +35,17 @@ pub use host::{
     SCAN_END, ScopeRows, SqlLog, StoredCheckpoint, Write, host_id,
 };
 pub use image::{FileIo, Header, Image, ImageOptions, Medium};
+pub use layouts::{
+    CHILD_SCOPE_CHARS, CHILD_SCOPE_DIGEST_BYTES, Layout, LayoutError, child_scope_key,
+    child_scope_keyed,
+};
 pub use patch::apply as apply_patch;
 pub use record::{Outcome, Record, Status, decode, encode};
 pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
-pub use writer::{EVENT_GAP, FIRST_ROW, Follower, Point, Row, SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows};
+pub use writer::{
+    EVENT_GAP, FIRST_ROW, Follower, LEGACY_OPEN_RETRIES, Point, Row, SNAPSHOT_RATIO, Stats,
+    TurnLog, Writing, rows,
+};

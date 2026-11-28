@@ -15,6 +15,7 @@ pub mod console;
 #[cfg(target_os = "macos")]
 pub mod core_foundation;
 pub mod crc32;
+pub mod environment;
 mod decimal;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod entry;
@@ -78,6 +79,12 @@ pub use zero::{zero, zero_vec};
 #[macro_export]
 macro_rules! main {
     ($run:path) => {
+        $crate::main!($run, take = []);
+    };
+    ($run:path, take = [$($name:expr),* $(,)?]) => {
+        $crate::main!($run, take = [$($name),*], split = $crate::entry::split_read_only_segments);
+    };
+    ($run:path, take = [$($name:expr),* $(,)?], split = $split:path) => {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         #[unsafe(no_mangle)]
         extern "C" fn main(
@@ -85,11 +92,14 @@ macro_rules! main {
             arguments: *const *const $crate::libc::c_char,
         ) -> $crate::libc::c_int {
             $crate::entry::prepare(count, arguments);
+            $crate::environment::take_before_threads(&[$($name),*]);
+            $split();
             $crate::entry::exit($run())
         }
 
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         fn main() -> ::std::process::ExitCode {
+            $crate::environment::take_before_threads(&[$($name),*]);
             $run()
         }
     };

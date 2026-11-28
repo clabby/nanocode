@@ -79,6 +79,12 @@ pub enum StoreError {
         admit_ms: u64,
     },
 
+    Queued {
+        ahead: u32,
+        depth: u32,
+        waited_ms: u64,
+    },
+
     Conflict {
         expected: u64,
         actual: u64,
@@ -110,6 +116,15 @@ impl std::fmt::Display for StoreError {
                 formatter,
                 "the read waited {admit_ms} ms for one of {capacity} read admissions \
                  and did not start"
+            ),
+            Self::Queued {
+                ahead,
+                depth,
+                waited_ms,
+            } => write!(
+                formatter,
+                "the job waited {waited_ms} ms behind {ahead} queued jobs of its log's writer \
+                 and did not start ({depth} still queued)"
             ),
             Self::Conflict { expected, actual } => write!(
                 formatter,
@@ -514,6 +529,16 @@ pub trait Colocation: Send + Sync {
     fn colocate(&self, state_id: &str, beside: &str);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildPlace {
+    Own,
+    Parent,
+}
+
+pub trait ChildScopes: Send + Sync {
+    fn spawn<'a>(&'a self, state_id: &'a str) -> StoreFuture<'a, Result<ChildPlace, StoreError>>;
+}
+
 pub trait StoreHandles: Send + Sync {
     fn handle(&self) -> Box<dyn StateStore>;
 }
@@ -524,6 +549,10 @@ pub trait StateStore: MaybeSend {
     }
 
     fn handles(&self) -> Option<Arc<dyn StoreHandles>> {
+        None
+    }
+
+    fn child_scopes(&self) -> Option<Arc<dyn ChildScopes>> {
         None
     }
 

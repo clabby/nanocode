@@ -31,7 +31,7 @@ use nanocode_tui::{
     queue::{Queue, QueueKind, QueueState, QueuedPrompt},
     scheduler::RenderScheduler,
     spinner::{LABEL_TICK, Spinner},
-    terminal::{SelectionEvent, TerminalSession},
+    terminal::{Blocker, ProgramResume, ProgramStatus, SelectionEvent, TerminalSession},
     theme::Theme,
     transcript::{CellKind, NoticeLevel, ToolStatus, Transcript, TranscriptPolicy},
     tree::{AgentTree, NodeStatus},
@@ -61,6 +61,7 @@ pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(2);
 pub const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
 pub const TOOL_PREVIEW_LINES: usize = 6;
 pub const DIFF_PREVIEW_LINES: usize = 40;
+const PROGRAM_STATUS_APP: &str = "nanocode";
 
 pub enum AppEvent {
     Reload,
@@ -130,6 +131,10 @@ pub enum AppEvent {
     },
     Subagent(ScopedAgentUpdate),
     FocusReady(Box<crate::focus::FocusReady>),
+    Title {
+        session: String,
+        update: crate::naming::TitleUpdate,
+    },
     AgentStopped {
         root: String,
         id: nanocode::subagents::AgentId,
@@ -172,6 +177,7 @@ impl AppEvent {
             Self::Side { .. } => "side",
             Self::Subagent(_) => "subagent",
             Self::FocusReady(_) => "focus_ready",
+            Self::Title { .. } => "title",
             Self::AgentStopped { .. } => "agent_stopped",
             Self::AgentDirectory { .. } => "agent_directory",
             Self::AgentsListed { .. } => "agents_listed",
@@ -218,6 +224,13 @@ pub enum TurnState {
         control: TurnControl,
         since: Instant,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Unseen {
+    Nothing,
+    Done,
+    Failed,
 }
 
 pub enum PickerPurpose {
@@ -309,6 +322,8 @@ pub struct App {
     thinking_override: Option<Thinking>,
     tier_override: Option<ServiceTier>,
     awaiting_terminal: bool,
+    pub(crate) unseen: Unseen,
+    resumable: Option<String>,
     computer_use_notice: Option<String>,
     pub(crate) google_codes: Option<nanocode_sync::mpsc::WeakUnboundedSender<String>>,
     pub(crate) session_started: bool,
@@ -334,6 +349,7 @@ pub struct App {
     pub(crate) focus: Option<nanocode::subagents::AgentId>,
     pub(crate) views: HashMap<nanocode::subagents::AgentId, crate::focus::SubagentView>,
     pub(crate) panes: crate::side::Panes,
+    pub(crate) naming: Option<crate::naming::Naming>,
 }
 
 pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
@@ -380,7 +396,35 @@ fn reload_program() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 
+fn resume_program() -> std::io::Result<std::ffi::OsString> {
+    let name = invoked_name();
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&name).is_file()));
+    if on_path {
+        return Ok(name.into());
+    }
+    std::env::current_exe().map(PathBuf::into_os_string)
+}
+
+fn resume_command(session: &str) -> std::io::Result<Option<(Vec<String>, String)>> {
+    let program = resume_program()?;
+    let cwd = std::env::current_dir()?.into_os_string();
+    let argv = [program, "--resume".into(), session.into()]
+        .into_iter()
+        .chain(session_args(None))
+        .map(|argument| argument.into_string().ok())
+        .collect::<Option<Vec<_>>>();
+    Ok(argv.zip(cwd.into_string().ok()))
+}
+
 fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString> {
+    let mut args = session_args(session);
+    args.push("--reload-state".into());
+    args.push(state.into_os_string());
+    args
+}
+
+fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     let mut original = std::env::args_os().skip(1).peekable();
     while let Some(arg) = original.next() {
@@ -433,8 +477,6 @@ fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString>
         args.push("--resume".into());
         args.push(session.into());
     }
-    args.push("--reload-state".into());
-    args.push(state.into_os_string());
     args
 }
 
@@ -445,9 +487,12 @@ fn reload(session: Option<String>, state: PathBuf) -> String {
         Ok(program) => program,
         Err(error) => return format!("reload failed to locate nanocode: {error}"),
     };
-    let error = std::process::Command::new(&program)
-        .args(reload_args(session.as_deref(), state.clone()))
-        .exec();
+    let mut command = std::process::Command::new(&program);
+    command.args(reload_args(session.as_deref(), state.clone()));
+    if let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) {
+        command.env(crate::RESUME_TOKEN, token);
+    }
+    let error = command.exec();
     format!(
         "reload failed to start {}: {error}; saved window state: {}",
         program.display(),
@@ -653,6 +698,11 @@ impl App {
             if let Some(at) = self.autoscroll_at {
                 scheduler.request_at(at);
             }
+            let status = self.program_status();
+            terminal.report_status(PROGRAM_STATUS_APP, status, self.title())?;
+            terminal.notify(PROGRAM_STATUS_APP, status, self.title())?;
+            terminal.set_window_title(self.title().unwrap_or(PROGRAM_STATUS_APP))?;
+            self.report_resume(terminal)?;
             let deadline = scheduler.deadline();
             nanocode_sync::select! {
                 event = input.next() => {
@@ -757,6 +807,70 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn report_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
+        let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) else {
+            return Ok(());
+        };
+        let Some(token) = token.to_str() else {
+            return Ok(());
+        };
+        let session = self
+            .host
+            .config
+            .store
+            .is_some()
+            .then(|| self.session_id())
+            .flatten();
+        if session == self.resumable {
+            return Ok(());
+        }
+        match &session {
+            Some(id) => match resume_command(id)? {
+                Some((argv, cwd)) => terminal.report_resume(
+                    token,
+                    ProgramResume::Command {
+                        argv: &argv,
+                        cwd: &cwd,
+                    },
+                )?,
+                None => terminal.report_resume(token, ProgramResume::Clear)?,
+            },
+            None => terminal.report_resume(token, ProgramResume::Clear)?,
+        }
+        self.resumable = session;
+        Ok(())
+    }
+
+    pub(crate) fn forget_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
+        if self.resumable.is_none() {
+            return Ok(());
+        }
+        self.resumable = None;
+        match nanocode_sys::environment::taken(crate::RESUME_TOKEN).and_then(|token| token.to_str())
+        {
+            Some(token) => terminal.report_resume(token, ProgramResume::Clear),
+            None => Ok(()),
+        }
+    }
+
+    fn program_status(&self) -> ProgramStatus {
+        if self
+            .google_codes
+            .as_ref()
+            .is_some_and(|codes| codes.upgrade().is_some())
+        {
+            return ProgramStatus::Blocked(Blocker::Auth);
+        }
+        if self.animating() {
+            return ProgramStatus::Working;
+        }
+        match self.unseen {
+            Unseen::Nothing => ProgramStatus::Idle,
+            Unseen::Done => ProgramStatus::Done,
+            Unseen::Failed => ProgramStatus::Error,
+        }
     }
 
     fn animating(&self) -> bool {
@@ -915,6 +1029,11 @@ impl App {
                     return Redraw::None;
                 }
                 self.turn = TurnState::Idle;
+                self.unseen = match (&result, self.interrupting) {
+                    (_, true) => Unseen::Nothing,
+                    (Ok(_), false) => Unseen::Done,
+                    (Err(_), false) => Unseen::Failed,
+                };
                 if std::mem::take(&mut self.resuming) && result.is_err() && !self.interrupting {
                     self.hold_after_failed_resume();
                 }
@@ -1109,6 +1228,10 @@ impl App {
                 self.focus_ready(*ready);
                 Redraw::Immediate
             }
+            AppEvent::Title { session, update } => {
+                self.title_update(session, update);
+                Redraw::Immediate
+            }
             AppEvent::AgentStopped { root, id, result } => {
                 if let Some(scope) = self.scope_of(&root) {
                     self.agent_stopped(scope, id, result);
@@ -1152,6 +1275,8 @@ impl App {
     }
 
     fn ready(&mut self, ready: Ready) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        nanocode_sys::entry::release_file_pages();
         self.starting = false;
         self.moved = false;
         self.generation += 1;
@@ -1199,6 +1324,7 @@ impl App {
         self.turn = TurnState::Idle;
         self.awaiting_terminal = false;
         self.events = Some((self.generation, ready.events));
+        self.read_title(&ready.agent);
         self.agent = Some(ready.agent);
         if let Some(side) = self.reload_side.take() {
             self.restore_side(side);
@@ -1548,6 +1674,7 @@ impl App {
         durable: bool,
     ) {
         nanocode_tui::highlight::prewarm();
+        self.name_session(&agent, &text);
         self.resuming = durable;
         self.resumes.insert(id.clone(), (sent.clone(), durable));
         self.queue.push(QueuedPrompt {
@@ -1817,6 +1944,7 @@ impl App {
     fn handle_terminal(&mut self, event: Event, terminal: &mut TerminalSession) -> bool {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.unseen = Unseen::Nothing;
                 self.handle_key(key, terminal);
                 if let Some((text, copied)) = self.pending_copy.take() {
                     match terminal.copy(&text) {
@@ -1889,6 +2017,17 @@ impl App {
                 selected || handled
             }
             Event::Resize(..) => true,
+            Event::FocusGained | Event::FocusLost => {
+                terminal.set_focused(event == Event::FocusGained);
+                false
+            }
+            Event::ColorScheme(scheme) => {
+                let changed = self.theme.set_system_scheme(scheme);
+                if changed {
+                    self.transcript.invalidate();
+                }
+                changed
+            }
             _ => false,
         }
     }
@@ -2481,6 +2620,7 @@ impl App {
                 self.request_switch(self.model.clone(), self.thinking, tier, self.route);
             }
             "btw" => self.btw(argument.to_owned()),
+            "rename" => self.rename(argument),
             "collapse" => self.collapse_side(),
             "split" => self.split_side(),
             "close" => self.close_side(),
@@ -2863,7 +3003,7 @@ impl App {
         Ok(match self.route {
             _ if *family == self.model.family() => (self.route, self.model.clone()),
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
-            Route::Native | Route::Boundless => (
+            Route::Native | Route::Boundless | Route::OpenCodeGo => (
                 Route::Native,
                 self.host.config.clients.default_model(family)?,
             ),

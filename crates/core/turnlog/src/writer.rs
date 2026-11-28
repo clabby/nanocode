@@ -3,7 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -35,6 +38,7 @@ use crate::{
 pub const EVENT_GAP: u64 = 1 << 14;
 pub const SNAPSHOT_RATIO: usize = 2;
 pub const FIRST_ROW: u64 = 1;
+pub const LEGACY_OPEN_RETRIES: u32 = 8;
 const CLAIM: &str = "writer";
 const SETTLE_ROUNDS: usize = 2;
 
@@ -52,6 +56,7 @@ pub enum Point {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
     pub admissions: u64,
+    pub grouped: u64,
     pub boundaries: u64,
     pub calls: u64,
     pub cancels: u64,
@@ -61,7 +66,9 @@ pub struct Stats {
     pub index_loads: u64,
     pub page_rows: u64,
     pub pages: u64,
+    pub pages_unheld: u64,
     pub parts: u64,
+    pub queue_depth_max: u64,
     pub placed_bytes: u64,
     pub plain_bytes: u64,
     pub progress: u64,
@@ -72,9 +79,22 @@ pub struct Stats {
     pub sections: u64,
     pub snapshot_bytes: u64,
     pub snapshots: u64,
+    pub settles: u64,
 }
 
 impl Stats {
+    const fn landed(&mut self, point: Point) {
+        match point {
+            Point::Admission => self.admissions += 1,
+            Point::Call => self.calls += 1,
+            Point::Cancel => self.cancels += 1,
+            Point::Finish => self.finishes += 1,
+            Point::Floor => self.floors += 1,
+            Point::Progress => self.progress += 1,
+            Point::Recovery => self.recoveries += 1,
+        }
+    }
+
     #[must_use]
     pub const fn rows(&self) -> u64 {
         self.admissions
@@ -484,10 +504,35 @@ const SECTIONS_PER_CALL: usize = 64;
 #[derive(Default)]
 struct Reads {
     covered: Vec<Range<u64>>,
+    links: BTreeMap<u64, Vec<Range<u64>>>,
     rows: BTreeMap<u64, String>,
 }
 
 impl Reads {
+    fn chain(&self, row: u64, from: u64) -> Option<Vec<(u64, String)>> {
+        let links = self.links.get(&row)?;
+        assert!(
+            links.last().is_some_and(|link| link.start == row),
+            "a chain's links end at the section they lead to"
+        );
+        let mut rows = Vec::new();
+        for link in links.iter().filter(|link| link.start >= from) {
+            if !self.holds(link) {
+                return None;
+            }
+            rows.extend(
+                self.rows
+                    .range(link.clone())
+                    .map(|(seq, body)| (*seq, body.clone())),
+            );
+        }
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "a chain's rows read in order"
+        );
+        Some(rows)
+    }
+
     fn holds(&self, range: &Range<u64>) -> bool {
         self.covered
             .iter()
@@ -575,11 +620,23 @@ async fn read_sections(
 ) -> Result<Vec<Vec<Record>>, StoreError> {
     let mut read = Vec::with_capacity(sections.len());
     for batch in sections.chunks(SECTIONS_PER_CALL) {
-        let wanted = batch
-            .iter()
-            .map(|(_, section)| chained(fold, chains, *section))
-            .collect();
         let mut reads = Reads::default();
+        let mut wanted = Vec::with_capacity(batch.len());
+        for (_, section) in batch {
+            let range = chained(fold, chains, *section);
+            match fold.chain_links(*section) {
+                Some(links) => {
+                    wanted.extend(
+                        links
+                            .iter()
+                            .filter(|link| link.start >= range.start)
+                            .cloned(),
+                    );
+                    reads.links.insert(section.row, links);
+                }
+                None => wanted.push(range),
+            }
+        }
         reads.fetch(host, scope, wanted).await?;
         for (owner, section) in batch {
             read.push(section_records(&reads, host, scope, owner, *section, chains).await?);
@@ -650,7 +707,10 @@ async fn section_records(
                 monotonic_counter.nc.turnlog.chain_rows_skipped = from - first
             });
             if from < section.row {
-                stored = chain_rows(reads.scan(host, scope, from, end).await?);
+                stored = match reads.chain(section.row, from) {
+                    Some(rows) => chain_rows(rows),
+                    None => chain_rows(reads.scan(host, scope, from, end).await?),
+                };
             }
         }
     }
@@ -748,6 +808,44 @@ struct Attempt {
     seq: u64,
     sent: Unsettled,
     carried: usize,
+    unlanded: Box<Unlanded>,
+}
+
+struct Unlanded {
+    fold: Fold,
+    landing: Landing,
+}
+
+struct Landing {
+    seq: u64,
+    point: Point,
+    rows: usize,
+    extensible: bool,
+    bytes: usize,
+    body_len: usize,
+    boundary: bool,
+    placing: Option<Placing>,
+    sectioned_rows: u64,
+    sectioned_bytes: u64,
+    tails: Vec<(String, u64)>,
+    recovered: Vec<String>,
+    plain: Vec<u8>,
+    framed: Option<Vec<u8>>,
+    records: nanocode_compression::xz::LzmaState,
+    keep: u64,
+    keep_fact: u64,
+    written_len: usize,
+    snapshot: Option<Partitioned>,
+}
+
+struct Sealing {
+    seq: u64,
+    rows: usize,
+    bytes: usize,
+    keep: u64,
+    keep_fact: u64,
+    written_len: usize,
+    sectioned_rows: u64,
 }
 
 impl Attempt {
@@ -1004,6 +1102,23 @@ async fn load_many(
         fold.warm(owner, groups)?;
     }
     Ok(())
+}
+
+async fn forgetting(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+) -> Result<Vec<String>, StoreError> {
+    if !crate::sim::mutated(crate::sim::Mutation::WarmLoadsHistory) {
+        return Ok(fold.forgetting());
+    }
+    root(host, scope, fold, stats, chains).await?;
+    let pages = fold.cold_pages();
+    index_pages(host, scope, fold, stats, chains, pages).await?;
+    fold.unshelve_all();
+    Ok(fold.cold_owners())
 }
 
 async fn warm_state(
@@ -1580,7 +1695,8 @@ impl Follower {
         let mut fold = std::mem::take(&mut self.fold);
         let mut stats = std::mem::take(&mut self.stats);
         let mut chains = Chains::default();
-        let forgetting = fold.forgetting();
+        let forgetting =
+            forgetting(&*self.host, &self.scope, &mut fold, &mut stats, &mut chains).await?;
         warm(
             &*self.host,
             &self.scope,
@@ -1623,21 +1739,28 @@ impl Follower {
         let (riding, riders) = mpsc::unbounded_channel();
         let writer = self.writer(riders).await?;
         let Self {
-            host,
-            raw,
-            scope,
-            within,
-            ..
+            raw, scope, within, ..
         } = self;
+        let queued = Arc::new(AtomicU32::new(0));
+        let queue_depth_max = Arc::new(AtomicU32::new(0));
+        let finished = Arc::new(AtomicU64::new(0));
+        let host = crate::bound::counted(&raw, within, &finished);
         let writing = Writing {
+            deferred: false,
+            grouped: false,
             host,
             limit: None,
+            owing: None,
+            queued: Arc::clone(&queued),
+            finished: Arc::clone(&finished),
+            running: false,
             max_tail: None,
             chain_bytes: None,
             ratio: SNAPSHOT_RATIO,
             retain: None,
             rows: None,
             scope: Arc::clone(&scope),
+            tail_min: None,
             whole: false,
             writer,
         };
@@ -1647,6 +1770,10 @@ impl Follower {
         nanocode_platform::spawn_local(serving);
         Ok(TurnLog {
             letters,
+            queued,
+            queue_depth_max,
+            finished,
+            posted: AtomicU64::new(0),
             raw,
             riding,
             scope,
@@ -1658,6 +1785,51 @@ impl Follower {
 }
 
 impl Writer {
+    fn snapshotted(&mut self, part: Partitioned, sealing: &Sealing) {
+        let Sealing {
+            seq,
+            rows,
+            bytes,
+            keep,
+            keep_fact,
+            written_len,
+            sectioned_rows,
+        } = *sealing;
+        let packed = part.head;
+        let rewritten = part.sections.bytes + part.index.bytes;
+        self.fold.sectioned(
+            part.sections.entries,
+            part.index.pages,
+            part.index.groups,
+            part.index.root,
+        );
+        self.stats.sections += sectioned_rows;
+        self.stats.snapshot_bytes += rewritten as u64;
+        self.fold.seal(seq, keep);
+        self.fold.seal_facts(seq, keep_fact);
+        self.history.clear();
+        self.history.extend(packed.suffix());
+        self.previous = packed.trimmed().then(|| Previous {
+            bytes,
+            parts: rows,
+            seq,
+            suffix: String::from_utf8(packed.suffix().to_vec())
+                .expect("turn log records encode as UTF-8"),
+        });
+        self.snapshot = bytes + part.rewrite;
+        self.check = bytes + part.rewrite;
+        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+            histogram.nc.turnlog.snapshot_bytes = u64::try_from(bytes + part.rewrite).unwrap_or(u64::MAX),
+            histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(self.state).unwrap_or(u64::MAX)
+        });
+        self.tail = 0;
+        self.tail_plain = 0;
+        self.tail_rows = rows - 1;
+        self.tried = None;
+        self.stats.snapshots += 1;
+        self.stats.snapshot_bytes += written_len as u64;
+    }
+
     fn live(&self) -> Result<(), StoreError> {
         if self.fenced && !crate::sim::mutated(crate::sim::Mutation::FencedServesReads) {
             return Err(StoreError::Fenced);
@@ -1720,6 +1892,36 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, ()> + Send
 
 type Replied<R> = std::thread::Result<R>;
 
+type Owed = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
+
+struct Owing {
+    point: Point,
+    replies: Vec<Owed>,
+    closes: u32,
+}
+
+enum Kind<R> {
+    Plain,
+    Read,
+    Grouped(fn(Replied<R>, StoreError) -> Replied<R>),
+}
+
+struct Posted<R> {
+    ahead: u32,
+    start: oneshot::Receiver<()>,
+    replied: oneshot::Receiver<Replied<R>>,
+}
+
+fn refused<T, E: From<StoreError>>(
+    answer: Replied<Result<T, E>>,
+    error: StoreError,
+) -> Replied<Result<T, E>> {
+    match answer {
+        Ok(Ok(_)) => Ok(Err(E::from(error))),
+        answer => answer,
+    }
+}
+
 async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = letters.recv().await {
         job(&mut writing).await;
@@ -1728,6 +1930,10 @@ async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) 
 
 pub struct TurnLog {
     letters: mpsc::UnboundedSender<Job>,
+    queued: Arc<AtomicU32>,
+    queue_depth_max: Arc<AtomicU32>,
+    finished: Arc<AtomicU64>,
+    posted: AtomicU64,
     raw: Arc<dyn LogHost>,
     riding: mpsc::UnboundedSender<Riding>,
     scope: Arc<str>,
@@ -1737,16 +1943,61 @@ pub struct TurnLog {
 }
 
 pub struct Writing {
+    deferred: bool,
+    grouped: bool,
     host: Arc<dyn LogHost>,
     limit: Option<usize>,
+    owing: Option<Owing>,
+    queued: Arc<AtomicU32>,
+    finished: Arc<AtomicU64>,
+    running: bool,
     max_tail: Option<usize>,
     chain_bytes: Option<usize>,
     ratio: usize,
     retain: Option<usize>,
     rows: Option<usize>,
     scope: Arc<str>,
+    tail_min: Option<usize>,
     whole: bool,
     writer: Writer,
+}
+
+enum Reopened {
+    Opened(TurnLog),
+    Failed(StoreError),
+    Moved(StoreError),
+}
+
+fn reopens_spent(reopens: u32, waited: Duration, within: Option<Duration>) -> bool {
+    if crate::sim::mutated(crate::sim::Mutation::LegacyOpenUnbounded) {
+        return false;
+    }
+    assert!(
+        reopens <= LEGACY_OPEN_RETRIES,
+        "a legacy open reopens at most {LEGACY_OPEN_RETRIES} times"
+    );
+    reopens == LEGACY_OPEN_RETRIES || within.is_some_and(|within| waited >= within)
+}
+
+fn moved_past(scope: &str, reopens: u32, waited: Duration, error: &StoreError) -> StoreError {
+    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    let ahead = reopens + 1;
+    assert!(
+        ahead <= LEGACY_OPEN_RETRIES + 1,
+        "a refused open passed at most one snapshot per pass"
+    );
+    nanocode_trace::warn!(
+        scope = %scope,
+        ahead,
+        waited_ms,
+        error = %error,
+        "a legacy open passed its reopen bound while the log's snapshot kept moving"
+    );
+    StoreError::Queued {
+        ahead,
+        depth: 0,
+        waited_ms,
+    }
 }
 
 impl TurnLog {
@@ -1755,6 +2006,49 @@ impl TurnLog {
         scope: impl Into<Arc<str>>,
     ) -> Result<Self, StoreError> {
         Self::follow(host, scope).await?.finish().await
+    }
+
+    pub(crate) async fn reopening(
+        host: Arc<dyn LogHost>,
+        scope: impl Into<Arc<str>>,
+    ) -> Result<Self, StoreError> {
+        let scope = scope.into();
+        let within = crate::bound::own(&*host);
+        let started = nanocode_platform::now();
+        let mut reopens = 0;
+        loop {
+            let error = match Self::reopened(&host, &scope).await? {
+                Reopened::Opened(log) => return Ok(log),
+                Reopened::Failed(error) => return Err(error),
+                Reopened::Moved(error) => error,
+            };
+            let waited = nanocode_platform::elapsed(started);
+            if reopens_spent(reopens, waited, within) {
+                return Err(moved_past(&scope, reopens, waited, &error));
+            }
+            reopens += 1;
+        }
+    }
+
+    async fn reopened(host: &Arc<dyn LogHost>, scope: &Arc<str>) -> Result<Reopened, StoreError> {
+        let follower = Self::follow(Arc::clone(host), Arc::clone(scope)).await?;
+        let loaded = follower.snapshot_row;
+        let error = match follower.finish().await {
+            Ok(log) => return Ok(Reopened::Opened(log)),
+            Err(error) => error,
+        };
+        if crate::sim::mutated(crate::sim::Mutation::LegacyOpenRaceFails) {
+            return Ok(Reopened::Failed(error));
+        }
+        let newest = host.load(scope).await?.first().map(|(seq, _)| *seq);
+        if newest <= loaded {
+            return Ok(Reopened::Failed(error));
+        }
+        assert!(
+            newest > loaded,
+            "a reopen of {scope} follows a snapshot past the one it loaded"
+        );
+        Ok(Reopened::Moved(error))
     }
 
     pub(crate) async fn follow(
@@ -1798,6 +2092,16 @@ impl TurnLog {
     }
 
     #[must_use]
+    pub fn snapshot_tail_min(self, min: Option<usize>) -> Self {
+        assert!(
+            min.is_none_or(|min| min > 0),
+            "a held first snapshot waits for some tail"
+        );
+        self.configure(move |writing| writing.tail_min = min);
+        self
+    }
+
+    #[must_use]
     pub fn max_tail_bytes(self, max: Option<usize>) -> Self {
         self.configure(move |writing| writing.max_tail = max);
         self
@@ -1822,7 +2126,7 @@ impl TurnLog {
     #[must_use]
     pub fn host_calls_within(mut self, within: Option<Duration>) -> Self {
         let within = within.or_else(|| crate::bound::own(&*self.raw));
-        let host = crate::bound::bounded(&self.raw, within);
+        let host = crate::bound::counted(&self.raw, within, &self.finished);
         self.configure(move |writing| writing.host = host);
         self.within = within;
         self
@@ -1878,8 +2182,8 @@ impl TurnLog {
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
     {
-        let (_, replied) = self.post(job);
-        async move { answered(self.served(replied).await) }
+        let posted = self.post(Kind::Plain, job);
+        async move { answered(self.served(posted.replied).await) }
     }
 
     #[track_caller]
@@ -1889,12 +2193,33 @@ impl TurnLog {
         E: From<StoreError> + Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
     {
-        let bounded = self.bounded(false, job);
+        let bounded = self.bounded(Kind::Plain, false, job);
         async move { bounded.await? }
     }
 
     #[track_caller]
-    fn post<R, J>(&self, job: J) -> (oneshot::Receiver<()>, oneshot::Receiver<Replied<R>>)
+    pub fn append_within<R, E, J>(&self, job: J) -> impl Future<Output = Result<R, E>>
+    where
+        R: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+        J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
+    {
+        let bounded = self.bounded(Kind::Grouped(refused::<R, E>), false, job);
+        async move { bounded.await? }
+    }
+
+    #[must_use]
+    pub fn queued(&self) -> u32 {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn jobs(&self) -> u64 {
+        self.posted.load(Ordering::Acquire)
+    }
+
+    #[track_caller]
+    fn post<R, J>(&self, kind: Kind<R>, job: J) -> Posted<R>
     where
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
@@ -1904,40 +2229,28 @@ impl TurnLog {
         let caller = nanocode_trace::Span::current();
         let site = std::panic::Location::caller();
         let queued = timed().then(nanocode_platform::now);
+        let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
+        self.posted.fetch_add(1, Ordering::AcqRel);
+        if !crate::sim::mutated(crate::sim::Mutation::QueueDepthUncounted) {
+            self.queue_depth_max.fetch_max(ahead + 1, Ordering::AcqRel);
+        }
         let letter: Job = Box::new(move |writing| {
             Box::pin(async move {
-                if reply.is_closed() {
+                writing.taken();
+                if reply.is_closed() && !crate::sim::mutated(crate::sim::Mutation::QueueRunsDropped)
+                {
+                    writing.done().await;
                     return;
                 }
                 let taken = queued.map(|queued| (queued, nanocode_platform::now()));
-                let span = match taken {
-                    Some((queued, taken)) => {
-                        let waited = taken.saturating_duration_since(queued);
-                        let job = job_site(site);
-                        let span = nanocode_trace::info_span!(
-                            target: "nanocode",
-                            parent: caller.id(),
-                            "turnlog.writer.job",
-                            job = job.as_str(),
-                            queue.ms = waited.as_secs_f64() * 1_000.0,
-                        );
-                        span.in_scope(|| {
-                            nanocode_trace::event!(
-                                target: "nc_metrics",
-                                nanocode_trace::Level::INFO,
-                                {
-                                    histogram.nc.turnlog.writer_queue_micros =
-                                        u64::try_from(waited.as_micros()).unwrap_or(u64::MAX)
-                                }
-                            );
-                        });
-                        span
-                    }
-                    None => nanocode_trace::Span::none(),
-                };
+                let span = job_span(&caller, site, taken);
                 let _ = started.send(());
+                if matches!(kind, Kind::Plain) {
+                    writing.flush().await;
+                }
                 writing.writer.chains.clear();
-                let work = std::panic::AssertUnwindSafe(async move { job(writing).await });
+                writing.grouped = matches!(kind, Kind::Grouped(_));
+                let work = std::panic::AssertUnwindSafe(async { job(&mut *writing).await });
                 let answer = if crate::sim::mutated(crate::sim::Mutation::AbandonRunningJob) {
                     let abandoned = Box::pin(reply.closed());
                     match select(
@@ -1952,43 +2265,53 @@ impl TurnLog {
                 } else {
                     Some(work.catch_unwind().instrument(span.clone()).await)
                 };
-                if let Some((_, taken)) = taken {
-                    let ran = nanocode_platform::now().saturating_duration_since(taken);
-                    span.in_scope(|| {
-                        nanocode_trace::event!(
-                            target: "nc_metrics",
-                            nanocode_trace::Level::INFO,
-                            {
-                                histogram.nc.turnlog.writer_job_micros =
-                                    u64::try_from(ran.as_micros()).unwrap_or(u64::MAX)
-                            }
-                        );
-                    });
-                }
+                writing.grouped = false;
+                let deferred = std::mem::take(&mut writing.deferred);
+                job_ran(&span, taken);
                 if let Some(answer) = answer {
-                    drop(reply.send(answer));
+                    match kind {
+                        Kind::Grouped(refuse) if deferred => {
+                            writing.owe(Box::new(move |outcome| {
+                                let answer = match outcome {
+                                    Ok(()) => answer,
+                                    Err(error) => refuse(answer, error),
+                                };
+                                drop(reply.send(answer));
+                            }));
+                        }
+                        _ => drop(reply.send(answer)),
+                    }
                 }
+                writing.done().await;
             })
         });
         assert!(
             self.letters.send(letter).is_ok(),
             "a turn log's writer takes letters while the log lives"
         );
-        (start, replied)
+        Posted {
+            ahead,
+            start,
+            replied,
+        }
+    }
+
+    async fn served<T>(&self, mut receiver: oneshot::Receiver<T>) -> T {
+        self.served_mut(&mut receiver).await
     }
 
     #[cfg(target_family = "wasm")]
-    async fn served<T>(&self, receiver: oneshot::Receiver<T>) -> T {
+    async fn served_mut<T>(&self, receiver: &mut oneshot::Receiver<T>) -> T {
         receiver
             .await
             .unwrap_or_else(|_| panic!("a turn log's writer answers every job it takes"))
     }
 
     #[cfg(not(target_family = "wasm"))]
-    async fn served<T>(&self, mut receiver: oneshot::Receiver<T>) -> T {
+    async fn served_mut<T>(&self, receiver: &mut oneshot::Receiver<T>) -> T {
         let mut serving = self.serving.clone();
         let answer = std::future::poll_fn(|context| {
-            if let std::task::Poll::Ready(answer) = std::pin::Pin::new(&mut receiver).poll(context)
+            if let std::task::Poll::Ready(answer) = std::pin::Pin::new(&mut *receiver).poll(context)
             {
                 return std::task::Poll::Ready(answer);
             }
@@ -1996,36 +2319,81 @@ impl TurnLog {
                 std::pin::Pin::new(&mut serving).poll(context).is_pending(),
                 "a turn log's writer serves while the log lives"
             );
-            std::pin::Pin::new(&mut receiver).poll(context)
+            std::pin::Pin::new(&mut *receiver).poll(context)
         })
         .await;
         answer.unwrap_or_else(|_| panic!("a turn log's writer answers every job it takes"))
     }
 
     #[track_caller]
-    fn bounded<R, J>(&self, reading: bool, job: J) -> impl Future<Output = Result<R, StoreError>>
+    fn bounded<R, J>(
+        &self,
+        kind: Kind<R>,
+        reading: bool,
+        job: J,
+    ) -> impl Future<Output = Result<R, StoreError>>
     where
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
     {
-        let (start, replied) = self.post(job);
+        let mut posted = self.post(kind, job);
         async move {
             if let Some(within) = self.within {
                 let unbounded = crate::sim::mutated(crate::sim::Mutation::HostUnbounded)
                     || (reading && crate::sim::mutated(crate::sim::Mutation::ReadsUnbounded));
                 if !unbounded {
-                    nanocode_platform::timeout(within, self.served(start))
-                        .await
-                        .map_err(|_| {
-                            StoreError::Backend(format!(
-                                "turn log writer of {} stayed held past {} ms",
-                                self.scope,
-                                within.as_millis()
-                            ))
-                        })?;
+                    self.started_within(within, posted.ahead, &mut posted.start)
+                        .await?;
                 }
             }
-            Ok(answered(self.served(replied).await))
+            Ok(answered(self.served(posted.replied).await))
+        }
+    }
+
+    async fn started_within(
+        &self,
+        within: Duration,
+        ahead: u32,
+        start: &mut oneshot::Receiver<()>,
+    ) -> Result<(), StoreError> {
+        let mut waited = Duration::ZERO;
+        for _ in 0..=ahead {
+            let seen = self.finished.load(Ordering::Acquire);
+            if nanocode_platform::timeout(within, self.served_mut(start))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            waited += within;
+            let stalled = self.finished.load(Ordering::Acquire) == seen;
+            if stalled || crate::sim::mutated(crate::sim::Mutation::QueueDeadlineFixed) {
+                break;
+            }
+        }
+        Err(self.unstarted(ahead, waited))
+    }
+
+    fn unstarted(&self, ahead: u32, waited: Duration) -> StoreError {
+        let depth = self.queued.load(Ordering::Acquire);
+        let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        nanocode_trace::warn!(
+            scope = %self.scope,
+            ahead,
+            depth,
+            waited_ms,
+            "turn log writer queue passed a job's start deadline"
+        );
+        if crate::sim::mutated(crate::sim::Mutation::QueuedUntyped) {
+            return StoreError::Backend(format!(
+                "turn log writer of {} stayed held past {waited_ms} ms",
+                self.scope
+            ));
+        }
+        StoreError::Queued {
+            ahead,
+            depth,
+            waited_ms,
         }
     }
 
@@ -2033,25 +2401,27 @@ impl TurnLog {
     where
         R: Send + 'static,
     {
-        self.write(move |writing| Box::pin(std::future::ready(read(&writing.writer.fold))))
-            .await
+        let posted = self.post(Kind::Read, move |writing| {
+            Box::pin(std::future::ready(read(&writing.writer.fold)))
+        });
+        answered(self.served(posted.replied).await)
     }
 
     pub async fn load_owner(&self, owner: &str) -> Result<(), StoreError> {
         let owner = owner.to_owned();
-        self.bounded(true, move |writing| {
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move { writing.load_owner(&owner).await })
         })
         .await?
     }
 
     pub async fn load_index(&self) -> Result<(), StoreError> {
-        self.bounded(true, |writing| Box::pin(writing.load_index()))
+        self.bounded(Kind::Plain, true, |writing| Box::pin(writing.load_index()))
             .await?
     }
 
     pub async fn load_all(&self) -> Result<u64, StoreError> {
-        self.bounded(true, |writing| Box::pin(writing.load_all()))
+        self.bounded(Kind::Plain, true, |writing| Box::pin(writing.load_all()))
             .await?
     }
 
@@ -2064,10 +2434,16 @@ impl TurnLog {
         R: Send + 'static,
     {
         let owners = owners.to_vec();
-        self.bounded(true, move |writing| {
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
+                drop(writing.writer.fold.take_warmed());
                 writing.warm_owners(&owners).await?;
-                Ok(read(&writing.writer.fold))
+                let value = read(&writing.writer.fold);
+                let warmed = writing.writer.fold.take_warmed();
+                if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
+                    writing.writer.fold.cool(&warmed);
+                }
+                Ok(value)
             })
         })
         .await?
@@ -2082,7 +2458,7 @@ impl TurnLog {
         R: Send + 'static,
     {
         let owner = owner.to_owned();
-        self.bounded(true, move |writing| {
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
                 writing.load_owner(&owner).await?;
                 Ok(read(&writing.writer.fold))
@@ -2092,13 +2468,17 @@ impl TurnLog {
     }
 
     pub async fn reclaim(&self) -> Result<(), StoreError> {
-        self.bounded(false, |writing| Box::pin(writing.claimed()))
+        self.bounded(Kind::Plain, false, |writing| Box::pin(writing.claimed()))
             .await?
     }
 
     pub async fn stats(&self) -> Stats {
-        self.write(|writing| Box::pin(std::future::ready(writing.writer.stats)))
-            .await
+        let posted = self.post(Kind::Read, |writing| {
+            Box::pin(std::future::ready(writing.writer.stats))
+        });
+        let mut stats = answered(self.served(posted.replied).await);
+        stats.queue_depth_max = u64::from(self.queue_depth_max.load(Ordering::Acquire));
+        stats
     }
 
     pub async fn history<S>(
@@ -2110,7 +2490,7 @@ impl TurnLog {
     where
         S: Send + 'static,
     {
-        self.bounded(true, move |writing| {
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
                 let mut kept = kept;
                 writing
@@ -2127,7 +2507,7 @@ impl TurnLog {
         digests: &[Digest],
     ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
         let digests = digests.to_vec();
-        self.bounded(true, move |writing| {
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
                 writing.writer.live()?;
                 writing.blobs(&digests).await
@@ -2156,23 +2536,115 @@ impl TurnLog {
         &self,
         after: u64,
         kept: S,
-        mut take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
+        take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
     ) -> Result<S, StoreError>
     where
         S: Send + 'static,
     {
-        self.bounded(true, move |writing| {
+        self.facts_through(after, kept, take)
+            .await
+            .map(|(kept, _)| kept)
+    }
+
+    pub async fn facts_through<S>(
+        &self,
+        after: u64,
+        mut kept: S,
+        mut take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
+    ) -> Result<(S, u64), StoreError>
+    where
+        S: Send + 'static,
+    {
+        let sealed = self.read(Sealed::of).await;
+        let sealed_last = sealed.segments.last().map_or(0, |segment| segment.last);
+        let mut scanned = Stats::default();
+        let through = if crate::sim::mutated(crate::sim::Mutation::FactsScanOnWriter) {
+            after
+        } else {
+            let host = crate::bound::bounded(&self.raw, self.within);
+            sealed_facts(
+                &*host,
+                &self.scope,
+                &sealed,
+                &mut scanned,
+                (FactsSite::Load, after),
+                |seq, state, fact| {
+                    take(&mut kept, seq, state, fact);
+                },
+            )
+            .await?
+        };
+        self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
-                let mut kept = kept;
                 writing.writer.live()?;
+                writing.writer.stats.pages += scanned.pages;
+                writing.writer.stats.pages_unheld += scanned.pages;
+                writing.writer.stats.page_rows += scanned.page_rows;
                 writing
-                    .facts_from(after, |seq, state, fact| take(&mut kept, seq, state, fact))
+                    .facts_at(FactsSite::Load, through, |seq, state, fact| {
+                        take(&mut kept, seq, state, fact);
+                    })
                     .await?;
-                Ok(kept)
+                let head = writing.writer.fold.next_fact() - 1;
+                assert!(
+                    head >= sealed_last,
+                    "a fold's facts reach past every sealed one"
+                );
+                Ok((kept, head))
             })
         })
         .await?
     }
+}
+
+fn job_span(
+    caller: &nanocode_trace::Span,
+    site: &'static std::panic::Location<'static>,
+    taken: Option<(nanocode_platform::Instant, nanocode_platform::Instant)>,
+) -> nanocode_trace::Span {
+    let Some((queued, taken)) = taken else {
+        return nanocode_trace::Span::none();
+    };
+    let waited = taken.saturating_duration_since(queued);
+    let job = job_site(site);
+    let span = nanocode_trace::info_span!(
+        target: "nanocode",
+        parent: caller.id(),
+        "turnlog.writer.job",
+        job = job.as_str(),
+        queue.ms = waited.as_secs_f64() * 1_000.0,
+    );
+    span.in_scope(|| {
+        nanocode_trace::event!(
+            target: "nc_metrics",
+            nanocode_trace::Level::INFO,
+            {
+                histogram.nc.turnlog.writer_queue_micros =
+                    u64::try_from(waited.as_micros()).unwrap_or(u64::MAX)
+            }
+        );
+    });
+    span
+}
+
+fn job_ran(
+    span: &nanocode_trace::Span,
+    taken: Option<(nanocode_platform::Instant, nanocode_platform::Instant)>,
+) {
+    let Some((_, taken)) = taken else {
+        return;
+    };
+    let ran = nanocode_platform::now().saturating_duration_since(taken);
+    span.in_scope(|| {
+        nanocode_trace::event!(
+            target: "nc_metrics",
+            nanocode_trace::Level::INFO,
+            {
+                histogram.nc.turnlog.writer_job_micros =
+                    u64::try_from(ran.as_micros()).unwrap_or(u64::MAX)
+            }
+        );
+    });
 }
 
 fn answered<R>(answer: Replied<R>) -> R {
@@ -2350,19 +2822,82 @@ async fn blobs(
     Ok(found)
 }
 
+#[derive(Clone, Copy)]
+enum FactsSite {
+    Load,
+    Append,
+}
+
+fn facts_scanned(site: FactsSite, scanned: u64, rows: u64, total: u64) {
+    assert!(
+        scanned <= total,
+        "a facts read scans only the fold's segments"
+    );
+    assert!(
+        rows >= scanned,
+        "each scanned segment holds a sealed fact row"
+    );
+    match site {
+        FactsSite::Load => {
+            nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+                monotonic_counter.nc.turnlog.facts_load_segments_scanned = scanned,
+                monotonic_counter.nc.turnlog.facts_load_rows_scanned = rows,
+                monotonic_counter.nc.turnlog.facts_load_segments_total = total
+            });
+        }
+        FactsSite::Append => {
+            nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+                monotonic_counter.nc.turnlog.facts_append_segments_scanned = scanned,
+                monotonic_counter.nc.turnlog.facts_append_rows_scanned = rows,
+                monotonic_counter.nc.turnlog.facts_append_segments_total = total
+            });
+        }
+    }
+}
+
+struct Sealed {
+    segments: Vec<Segment>,
+    end: u64,
+}
+
+impl Sealed {
+    fn of(fold: &Fold) -> Self {
+        Self {
+            segments: fold.fact_segments().to_vec(),
+            end: fold.fact_row(),
+        }
+    }
+}
+
 async fn facts_from(
     host: &dyn LogHost,
     scope: &str,
     (fold, stats): (&Fold, &mut Stats),
-    after: u64,
+    (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<(), StoreError> {
-    let segments = fold.fact_segments();
+    let sealed = Sealed::of(fold);
+    sealed_facts(host, scope, &sealed, stats, (site, after), &mut take).await?;
+    for (seq, state, fact) in fold.resident_facts(after) {
+        take(seq, state, fact);
+    }
+    Ok(())
+}
+
+async fn sealed_facts(
+    host: &dyn LogHost,
+    scope: &str,
+    sealed: &Sealed,
+    stats: &mut Stats,
+    (site, after): (FactsSite, u64),
+    mut take: impl FnMut(u64, Option<&str>, &StoredFact),
+) -> Result<u64, StoreError> {
+    let segments = &sealed.segments;
     let ends = segments
         .iter()
         .skip(1)
         .map(|segment| segment.row)
-        .chain([fold.fact_row()]);
+        .chain([sealed.end]);
     let (mut scanned, mut rows, mut plain, mut taken) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut skipped = 0_u64;
     for (segment, end) in segments.iter().zip(ends) {
@@ -2405,17 +2940,15 @@ async fn facts_from(
     }
     nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
         monotonic_counter.nc.turnlog.facts_scans = 1_u64,
-        monotonic_counter.nc.turnlog.facts_segments_scanned = scanned,
-        monotonic_counter.nc.turnlog.facts_rows_scanned = rows,
         monotonic_counter.nc.turnlog.facts_taken = taken,
         monotonic_counter.nc.turnlog.facts_skipped = skipped,
-        monotonic_counter.nc.turnlog.facts_segments_total = segments.len() as u64,
         histogram.nc.turnlog.facts_scan_plain_bytes = plain
     });
-    for (seq, state, fact) in fold.resident_facts(after) {
-        take(seq, state, fact);
-    }
-    Ok(())
+    facts_scanned(site, scanned, rows, segments.len() as u64);
+    let through = segments
+        .last()
+        .map_or(after, |segment| segment.last.max(after));
+    Ok(through)
 }
 
 impl Writing {
@@ -2438,12 +2971,21 @@ impl Writing {
         after: u64,
         take: impl FnMut(u64, Option<&str>, &StoredFact),
     ) -> Result<(), StoreError> {
+        self.facts_at(FactsSite::Append, after, take).await
+    }
+
+    async fn facts_at(
+        &mut self,
+        site: FactsSite,
+        after: u64,
+        take: impl FnMut(u64, Option<&str>, &StoredFact),
+    ) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         facts_from(
             &*self.host,
             &self.scope,
             (&writer.fold, &mut writer.stats),
-            after,
+            (site, after),
             take,
         )
         .await
@@ -2796,7 +3338,9 @@ impl Writing {
     }
 
     pub async fn commit(&mut self, point: Point) -> Result<u64, StoreError> {
-        self.committed(point, None).await.map(|(seq, _)| seq)
+        let answer = self.committed(point, None).await.map(|(seq, _)| seq);
+        self.answer_owed(answer.as_ref().map(drop).map_err(Clone::clone));
+        answer
     }
 
     pub async fn commit_carrying(
@@ -2804,7 +3348,98 @@ impl Writing {
         point: Point,
         rider: Rider<'_>,
     ) -> Result<(u64, bool), StoreError> {
-        self.committed(point, Some(rider)).await
+        let answer = self.committed(point, Some(rider)).await;
+        self.answer_owed(answer.as_ref().map(drop).map_err(Clone::clone));
+        answer
+    }
+
+    pub async fn commit_grouped(&mut self, point: Point) -> Result<(), StoreError> {
+        assert!(
+            self.grouped,
+            "only a grouped job leaves its commit to its group"
+        );
+        if !self.due()
+            && self.writer.attempts.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::GroupCommitOff)
+        {
+            self.deferred = true;
+            let closes = self.others();
+            let owing = self.owing.get_or_insert_with(|| Owing {
+                point,
+                replies: Vec::new(),
+                closes,
+            });
+            owing.point = point;
+            assert!(owing.closes > 0, "an open group still has jobs to take");
+            return Ok(());
+        }
+        self.commit(point).await.map(drop)
+    }
+
+    fn others(&self) -> u32 {
+        let queued = self.queued.load(Ordering::Acquire);
+        assert!(
+            queued >= u32::from(self.running),
+            "a running job is counted until it ends"
+        );
+        queued - u32::from(self.running)
+    }
+
+    fn due(&self) -> bool {
+        self.others() == 0 || self.owing.as_ref().is_some_and(|owing| owing.closes == 0)
+    }
+
+    fn taken(&mut self) {
+        assert!(!self.running, "a turn log's writer runs one job at a time");
+        self.running = true;
+        if let Some(owing) = &mut self.owing {
+            assert!(
+                owing.closes > 0,
+                "an open group closes before it takes a job past it"
+            );
+            owing.closes -= 1;
+        }
+    }
+
+    async fn done(&mut self) {
+        assert!(self.running, "a job ends only after the writer took it");
+        self.running = false;
+        let before = self.queued.fetch_sub(1, Ordering::AcqRel);
+        assert!(before > 0, "a turn log's writer ends only jobs it counted");
+        self.finished.fetch_add(1, Ordering::AcqRel);
+        if self.due() {
+            self.flush().await;
+        }
+    }
+
+    fn owe(&mut self, reply: Owed) {
+        let owing = self
+            .owing
+            .as_mut()
+            .expect("a deferred job's group stays open until its reply is owed");
+        owing.replies.push(reply);
+    }
+
+    async fn flush(&mut self) {
+        let Some(point) = self.owing.as_ref().map(|owing| owing.point) else {
+            return;
+        };
+        let flushed = self.commit(point).await;
+        assert!(
+            self.owing.is_none(),
+            "a flush answers every reply its group owed"
+        );
+        drop(flushed);
+    }
+
+    fn answer_owed(&mut self, outcome: Result<(), StoreError>) {
+        let Some(owing) = self.owing.take() else {
+            return;
+        };
+        for reply in owing.replies {
+            self.writer.stats.grouped += 1;
+            reply(outcome.clone());
+        }
     }
 
     async fn committed(
@@ -2823,7 +3458,60 @@ impl Writing {
         )
     }
 
-    async fn settle(&mut self, carried: usize) -> Result<(), StoreError> {
+    async fn settle(&mut self, index: usize) -> Result<u64, StoreError> {
+        let mut attempts = std::mem::take(&mut self.writer.attempts);
+        assert!(
+            index < attempts.len(),
+            "a settled append is one this writer sent"
+        );
+        let attempt = attempts.swap_remove(index);
+        drop(attempts);
+        if crate::sim::mutated(crate::sim::Mutation::SettleReloadsLog) {
+            self.reload(attempt.carried).await?;
+            return Ok(attempt.seq);
+        }
+        let Attempt {
+            carried,
+            sent,
+            seq,
+            unlanded,
+            ..
+        } = attempt;
+        let Unlanded { fold, landing } = *unlanded;
+        self.writer.stats.settles += 1;
+        assert_eq!(
+            landing.seq, seq,
+            "an append lands at the seq it was sent at"
+        );
+        let extended = match sent {
+            Unsettled::Extended { merged, .. } => Some(merged),
+            Unsettled::Appended(_) => None,
+        };
+        let writer = &mut self.writer;
+        assert!(
+            carried <= writer.buffer.len(),
+            "a landed append carried records still buffered"
+        );
+        let pushed = writer.buffer.split_off(carried);
+        let handed = writer.fold.last_event();
+        writer.fold = fold;
+        let landed = self.land(landing, extended);
+        let writer = &mut self.writer;
+        writer
+            .fold
+            .reopen(handed.saturating_sub(writer.fold.last_event()));
+        writer.floor = Some(writer.fold.last_event());
+        assert!(
+            writer.fold.last_event() >= handed,
+            "a settled writer hands out no event seq it handed out before"
+        );
+        for record in pushed {
+            self.push(record)?;
+        }
+        Ok(landed)
+    }
+
+    async fn reload(&mut self, carried: usize) -> Result<(), StoreError> {
         let mut follower = Follower::loading(
             Arc::clone(&self.host),
             Arc::clone(&self.host),
@@ -2879,8 +3567,7 @@ impl Writing {
         match settled {
             Settled::Absent => Ok(None),
             Settled::Attempt(index) => {
-                let (seq, carried) = (attempts[index].seq, attempts[index].carried);
-                self.settle(carried).await?;
+                let seq = self.settle(index).await?;
                 assert!(
                     self.writer.attempts.is_empty(),
                     "a settled writer holds no earlier append"
@@ -2994,15 +3681,14 @@ impl Writing {
             )?
         };
         let mut stream = Stream::new(&writer.history);
-        let framed = if self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some() {
-            let mut framed = Vec::with_capacity(plain.len() + 1);
-            framed.push(b'\n');
-            framed.extend_from_slice(&plain);
-            Cow::Owned(framed)
-        } else {
-            Cow::Borrowed(plain.as_slice())
-        };
-        let mut body = stream.pack(RECORDS, &framed)?;
+        let framed = (self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some())
+            .then(|| {
+                let mut framed = Vec::with_capacity(plain.len() + 1);
+                framed.push(b'\n');
+                framed.extend_from_slice(&plain);
+                framed
+            });
+        let mut body = stream.pack(RECORDS, framed.as_deref().unwrap_or(&plain))?;
         let keep = writer
             .buffer
             .iter()
@@ -3032,7 +3718,10 @@ impl Writing {
         let bound = self
             .max_tail
             .is_some_and(|max| writer.tail_plain + plain.len() >= max);
-        if due || bound || writer.tail + body.len() >= writer.check {
+        let held = self
+            .tail_min
+            .is_some_and(|min| writer.tail + body.len() < min);
+        if due || bound || (!held && writer.tail + body.len() >= writer.check) {
             let forgetting = writer.fold.forgetting();
             warm(
                 &*self.host,
@@ -3255,6 +3944,38 @@ impl Writing {
             dropped,
             superseded: &superseded,
         };
+        let landing = Landing {
+            seq,
+            point,
+            rows: stored.len(),
+            extensible: recovered.is_empty()
+                && stored.len() == 1
+                && codec::extensible(&stored[0].1),
+            bytes,
+            body_len,
+            boundary: boundary.is_some(),
+            placing,
+            sectioned_rows,
+            sectioned_bytes,
+            tails: writer
+                .buffer
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Checkpoint {
+                        revision, state, ..
+                    } => Some((state.clone(), *revision)),
+                    _ => None,
+                })
+                .collect(),
+            recovered,
+            plain,
+            framed,
+            records: stream.state(),
+            keep,
+            keep_fact,
+            written_len,
+            snapshot,
+        };
         let mut riding = Vec::new();
         while let Ok(ride) = self.writer.riders.try_recv() {
             riding.push(ride);
@@ -3288,7 +4009,7 @@ impl Writing {
         };
         let host = Arc::clone(&self.host);
         let scope = Arc::clone(&self.scope);
-        let (carried, extended) = {
+        let (rodes, carried, extended, done) = {
             let carrying = rider.and_then(|rider| {
                 let write = match extension {
                     Some(extension) => Write::Extend(extension),
@@ -3316,53 +4037,76 @@ impl Writing {
                     (Vec::new(), extended, done)
                 }
             };
-            let done = match done {
-                Ok(()) => {
-                    self.writer.attempts.clear();
-                    Ok(None)
-                }
-                Err(error) => {
-                    let written = match extension.zip(extended) {
-                        Some((extension, merged)) => Written::Extended(extension, merged),
-                        None => Written::Appended(&appended[..]),
-                    };
-                    self.writer.attempts.push(Attempt {
-                        op,
-                        seq,
-                        sent: Unsettled::of(&written),
-                        carried: buffered,
-                    });
-                    self.landed(error).await
-                }
-            };
-            answer(rodes, matches!(done, Ok(None)));
-            if let Some(index) = done? {
-                let landed = &self.writer.attempts[index];
-                let (seq, carried) = (landed.seq, landed.carried);
-                self.settle(carried).await?;
-                return Ok(self.writer.buffer.is_empty().then_some((seq, false)));
-            }
-            (carried, extended)
+            let done = done.map_err(|error| {
+                let written = match extension.zip(extended) {
+                    Some((extension, merged)) => Written::Extended(extension, merged),
+                    None => Written::Appended(&appended[..]),
+                };
+                (Unsettled::of(&written), error)
+            });
+            (rodes, carried, extended, done)
         };
         drop(appended);
         drop(statements);
         drop(held);
-        let added = if extended.is_some() {
-            body_len - 1 - SEAL
-        } else {
-            bytes
-        };
-        let writer = &mut self.writer;
-        writer.tail_row = match (extended, &snapshot, &boundary) {
-            (Some(merged), _, _) => Some(TailRow { bytes: merged, seq }),
-            (None, None, None)
-                if recovered.is_empty() && stored.len() == 1 && codec::extensible(&stored[0].1) =>
-            {
-                Some(TailRow { bytes, seq })
+        let (sent, error) = match done {
+            Ok(()) => {
+                self.writer.attempts.clear();
+                answer(rodes, true);
+                let seq = self.land(landing, extended);
+                return Ok(Some((seq, carried && explicit)));
             }
+            Err(unsettled) => unsettled,
+        };
+        let fold = self.writer.fold.clone();
+        self.writer.attempts.push(Attempt {
+            op,
+            seq,
+            sent,
+            carried: buffered,
+            unlanded: Box::new(Unlanded { fold, landing }),
+        });
+        let current = self.writer.attempts.len() - 1;
+        let landed = self.landed(error).await;
+        answer(rodes, matches!(landed, Ok(index) if index == current));
+        let index = landed?;
+        let seq = self.settle(index).await?;
+        Ok(self
+            .writer
+            .buffer
+            .is_empty()
+            .then_some((seq, index == current && carried && explicit)))
+    }
+
+    fn land(&mut self, landing: Landing, extended: Option<usize>) -> u64 {
+        let Landing {
+            seq,
+            point,
+            rows,
+            extensible,
+            bytes,
+            body_len,
+            boundary,
+            placing,
+            sectioned_rows,
+            sectioned_bytes,
+            tails,
+            recovered,
+            plain,
+            framed,
+            records,
+            keep,
+            keep_fact,
+            written_len,
+            snapshot,
+        } = landing;
+        let writer = &mut self.writer;
+        writer.tail_row = match (extended, &snapshot) {
+            (Some(merged), _) => Some(TailRow { bytes: merged, seq }),
+            (None, None) if !boundary && extensible => Some(TailRow { bytes, seq }),
             _ => None,
         };
-        writer.next = seq + stored.len() as u64;
+        writer.next = seq + rows as u64;
         writer.fold.committed(seq);
         if let Some(placing) = &placing {
             writer
@@ -3382,14 +4126,7 @@ impl Writing {
         if snapshot.is_some() {
             writer.tails.clear();
         } else {
-            for record in &writer.buffer {
-                if let Record::Checkpoint {
-                    revision, state, ..
-                } = record
-                {
-                    writer.tails.insert(state.clone(), *revision);
-                }
-            }
+            writer.tails.extend(tails);
         }
         writer.bases.clear();
         writer.buffer.clear();
@@ -3397,60 +4134,40 @@ impl Writing {
         if let Some(keep) = self.retain {
             writer.stats.retired += writer.fold.retire(keep) as u64;
         }
-        writer.stats.parts += stored.len() as u64 - 1;
+        writer.stats.parts += rows as u64 - 1;
         writer.stats.plain_bytes += plain.len() as u64;
         let snapshotted = snapshot.is_some();
         match snapshot {
             Some(part) => {
-                let packed = part.head;
-                let rewritten = part.sections.bytes + part.index.bytes;
-                writer.fold.sectioned(
-                    part.sections.entries,
-                    part.index.pages,
-                    part.index.groups,
-                    part.index.root,
-                );
-                writer.stats.sections += sectioned_rows;
-                writer.stats.snapshot_bytes += rewritten as u64;
-                writer.fold.seal(seq, keep);
-                writer.fold.seal_facts(seq, keep_fact);
-                writer.history.clear();
-                writer.history.extend(packed.suffix());
-                writer.previous = packed.trimmed().then(|| Previous {
-                    bytes,
-                    parts: stored.len(),
+                let sealing = Sealing {
                     seq,
-                    suffix: String::from_utf8(packed.suffix().to_vec())
-                        .expect("turn log records encode as UTF-8"),
-                });
-                writer.snapshot = bytes + part.rewrite;
-                writer.check = bytes + part.rewrite;
-                nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-                    histogram.nc.turnlog.snapshot_bytes = u64::try_from(bytes + part.rewrite).unwrap_or(u64::MAX),
-                    histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(writer.state).unwrap_or(u64::MAX)
-                });
-                writer.tail = 0;
-                writer.tail_plain = 0;
-                writer.tail_rows = stored.len() - 1;
-                writer.tried = None;
-                writer.stats.snapshots += 1;
-                writer.stats.snapshot_bytes += written_len as u64;
+                    rows,
+                    bytes,
+                    keep,
+                    keep_fact,
+                    written_len,
+                    sectioned_rows,
+                };
+                writer.snapshotted(part, &sealing);
             }
             None => {
-                if boundary.is_some() {
+                let added = if extended.is_some() {
+                    body_len - 1 - SEAL
+                } else {
+                    bytes
+                };
+                if boundary {
                     writer.fold.seal(seq, keep);
                     writer.history.clear();
                     writer.stats.boundaries += 1;
-                }
-                writer
-                    .history
-                    .extend(if boundary.is_some() { &plain } else { &framed });
-                if boundary.is_none() {
-                    writer.history.resume_records(stream.state());
+                    writer.history.extend(&plain);
+                } else {
+                    writer.history.extend(framed.as_deref().unwrap_or(&plain));
+                    writer.history.resume_records(records);
                 }
                 writer.tail += added;
                 writer.tail_plain += plain.len();
-                writer.tail_rows += stored.len();
+                writer.tail_rows += rows;
                 writer.stats.row_bytes += added as u64;
             }
         }
@@ -3458,19 +4175,11 @@ impl Writing {
             writer.fold.evict();
         }
         writer.fold.release();
-        match point {
-            Point::Admission => writer.stats.admissions += 1,
-            Point::Call => writer.stats.calls += 1,
-            Point::Cancel => writer.stats.cancels += 1,
-            Point::Finish => writer.stats.finishes += 1,
-            Point::Floor => writer.stats.floors += 1,
-            Point::Progress => writer.stats.progress += 1,
-            Point::Recovery => writer.stats.recoveries += 1,
-        }
-        Ok(Some((seq, carried && explicit)))
+        writer.stats.landed(point);
+        seq
     }
 
-    async fn landed(&mut self, error: StoreError) -> Result<Option<usize>, StoreError> {
+    async fn landed(&mut self, error: StoreError) -> Result<usize, StoreError> {
         let fenced = matches!(error, StoreError::Fenced);
         let unknown = self.writer.attempts.len() > 1;
         let settled = read_back(
@@ -3481,13 +4190,8 @@ impl Writing {
             unknown,
         )
         .await;
-        let current = self.writer.attempts.len() - 1;
         match settled {
-            Ok(Settled::Attempt(index)) if index == current => {
-                self.writer.attempts.clear();
-                Ok(None)
-            }
-            Ok(Settled::Attempt(index)) => Ok(Some(index)),
+            Ok(Settled::Attempt(index)) => Ok(index),
             Ok(Settled::Other) => {
                 self.writer.attempts.clear();
                 self.writer.fenced = true;

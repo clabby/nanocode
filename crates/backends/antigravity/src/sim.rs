@@ -16,6 +16,11 @@ pub enum Mutation {
     XhighAsHigh,
     HarnessDefaultsHigh,
     SteerJoinsResponses,
+    AbandonKeepsFold,
+    DirectToolsIgnored,
+    NestedStepsForgotten,
+    NestedResultUnparented,
+    StepsUnreserved,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

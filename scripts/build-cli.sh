@@ -46,7 +46,7 @@ plain() {
     NANOCODE_PYTHON_SHA256="$(digest "$out/nanocode-python")"
     export NANOCODE_PYTHON_SHA256
   fi
-  RUSTFLAGS="$remap" cargo build --locked --offline --profile "$profile" --target "$target" -p "$package" --bin "$bin" >&2
+  RUSTFLAGS="$remap" cargo rustc --locked --offline --profile "$profile" --target "$target" -p "$package" --bin "$bin" -- "$@" >&2
   cp "$dir/$target/$profile/$bin" "$out/$bin"
 }
 case $target in
@@ -82,7 +82,7 @@ case $target in
     ;;
   *-linux-*)
     if [ "${NANOCODE_BOLT:-}" != 1 ]; then
-      plain
+      plain -C panic=abort -C link-arg=-Wl,-T,"$root/scripts/cli-no-eh-frame.ld" -C link-arg=-Wl,--no-eh-frame-hdr
       echo "$out/$bin$exe"
       exit 0
     fi
@@ -104,7 +104,7 @@ case $target in
     optimize() {
       name=$1
       env "$nostrip" RUSTFLAGS="$flags" \
-        cargo rustc --locked --offline --profile "$profile" --target "$target" -p "$package" --bin "$name" -- -C save-temps -C link-arg=-Wl,-Map="$out/$name.map" --print link-args > "$out/$name.link.new"
+        cargo rustc --locked --offline --profile "$profile" --config "profile.$profile.package.$package.strip=\"none\"" --target "$target" -p "$package" --bin "$name" -- -C save-temps -C link-arg=-Wl,-Map="$out/$name.map" --print link-args > "$out/$name.link.new"
       if [ -s "$out/$name.link.new" ]; then mv "$out/$name.link.new" "$out/$name.link"; else rm "$out/$name.link.new"; fi
       built="$dir/$target/$profile/$name"
       train="$dir/bolt/$target/$name"

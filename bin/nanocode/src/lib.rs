@@ -11,6 +11,7 @@ mod commands;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
+mod opencode_go;
 mod defaults;
 mod events;
 mod exec;
@@ -21,6 +22,7 @@ mod host;
 mod interactive;
 mod login;
 mod models;
+mod naming;
 mod patch;
 mod prepare;
 mod python;
@@ -176,13 +178,24 @@ const fn is_cua(_: &Cli) -> bool {
     false
 }
 
+pub const RESUME_TOKEN: &str = "OSC7577_TOKEN";
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn split_read_only_segments() {
+    if nanocode_sys::entry::first_argument_is(c"exec") {
+        nanocode_sys::entry::split_read_only_segments();
+    } else {
+        nanocode_sys::entry::split_read_only_segments_in_background();
+    }
+}
+
 pub fn run() -> ExitCode {
     run_with(ModelClients::default())
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn version_requested() -> Option<ExitCode> {
-    nanocode_sys::entry::only_argument_in(&[c"--version", c"-V"]).then(|| {
+    nanocode_sys::entry::only_argument_in(nanocode_sys::entry::VERSION_ARGUMENTS).then(|| {
         let _ = nanocode_sys::entry::print(
             concat!("nanocode ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
         );
@@ -232,7 +245,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         eprintln!("nanocode: {error}");
         return ExitCode::FAILURE;
     }
-    let clients = match custom_endpoint::apply(clients) {
+    let clients = match custom_endpoint::apply(clients).and_then(opencode_go::apply) {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");
