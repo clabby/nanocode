@@ -26,6 +26,12 @@ const RUNNING: &str =
 pub(crate) const INTERRUPTED: &str =
     "Tool execution interrupted; outcome unknown. Check what it changed before you run it again.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Published,
+    Withheld,
+}
+
 #[derive(Debug)]
 pub(crate) struct ModelFailure {
     message: String,
@@ -199,6 +205,7 @@ impl Inner {
         extra: Option<&Content>,
         max_output_tokens: u32,
         call: u64,
+        output: Output,
         events: &AgentEventPublisher,
     ) -> Result<Reply> {
         let config = &self.config;
@@ -250,6 +257,9 @@ impl Inner {
         let mut on_part = |part: &Part| {
             first_event.get_or_insert_with(|| nanos(started));
             match (part.text.as_deref(), part.is_thought()) {
+                (Some(text), _) if !text.is_empty() && output == Output::Withheld => {
+                    first_output.get_or_insert_with(|| nanos(started));
+                }
                 (Some(text), true) if !text.is_empty() => {
                     first_output.get_or_insert_with(|| nanos(started));
                     emit(
@@ -415,8 +425,19 @@ impl Inner {
         self.write_transcript(state);
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
         let output_tokens = self.profile.get().compaction_output_tokens;
+        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
+            true => Output::Published,
+            false => Output::Withheld,
+        };
         let reply = self
-            .request(state, Some(&extra), output_tokens, state.calls, events)
+            .request(
+                state,
+                Some(&extra),
+                output_tokens,
+                state.calls,
+                output,
+                events,
+            )
             .await;
         let reply = match reply {
             Ok(reply) => reply,
@@ -761,8 +782,15 @@ impl Inner {
             Some(reply) => reply,
             None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
-                self.request(state, None, max_output_tokens, call_index, events)
-                    .await?
+                self.request(
+                    state,
+                    None,
+                    max_output_tokens,
+                    call_index,
+                    Output::Published,
+                    events,
+                )
+                .await?
             }
         };
         state.calls += 1;
@@ -907,6 +935,7 @@ impl Inner {
                 Some(&extra),
                 max_output_tokens,
                 state.calls,
+                Output::Withheld,
                 &runtime.events(),
             ))
             .await?;

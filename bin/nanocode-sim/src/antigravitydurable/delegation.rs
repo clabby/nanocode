@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_agent_core::events::AgentEventKind;
 
 const CHILD: &str = "GEMINI_CHILD_TASK";
 const OUTPUT: &str = "result from the Gemini child";
@@ -31,7 +32,10 @@ impl DelegationSender {
         let parts = if wire.compacting.load(Ordering::Acquire) {
             wire.compacted.fetch_add(1, Ordering::AcqRel);
             wire.check_compaction();
-            vec![json!({"text": "Compaction summary"})]
+            vec![
+                json!({"text": "Compaction thought", "thought": true}),
+                json!({"text": "Compaction summary"}),
+            ]
         } else if !streaming {
             return Err("a session given its tools made a grounding request".to_owned());
         } else {
@@ -225,8 +229,23 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
         return Err(result.final_message);
     }
     let mut nested = 0;
+    let mut compacting = None;
     while let Some(event) = events.try_recv() {
-        if event.kind != nanocode_agent_core::events::AgentEventKind::ToolResult {
+        match event.kind {
+            AgentEventKind::ModelCompactionStarted => compacting = Some(true),
+            AgentEventKind::ModelCompactionCompleted => compacting = Some(false),
+            AgentEventKind::AssistantDelta | AgentEventKind::ReasoningSummaryDelta
+                if compacting == Some(true) =>
+            {
+                return Err(format!(
+                    "antigravity_compaction_streamed: the compaction published {:?} {}",
+                    event.kind,
+                    event.payload.get()
+                ));
+            }
+            _ => {}
+        }
+        if event.kind != AgentEventKind::ToolResult {
             continue;
         }
         let payload: Value = serde_json::from_str(event.payload.get()).unwrap_or(Value::Null);
@@ -246,6 +265,11 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     }
     if nested == 0 {
         return Err("the parent's cells reported no nested tool results".to_owned());
+    }
+    if compacting != Some(false) {
+        return Err(format!(
+            "the compaction published no completed span: {compacting:?}"
+        ));
     }
     Ok(())
 }
