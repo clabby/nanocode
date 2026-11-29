@@ -417,8 +417,16 @@ impl ShellSessions {
                 .secrets
                 .as_ref()
                 .map_or_else(Vec::new, |secrets| secrets());
+            let overrides: Vec<_> = command
+                .session
+                .as_ref()
+                .map(SessionEnvironment::os_variables)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.environment.iter().cloned())
+                .collect();
             let (mut environment, secrets) =
-                process::sanitized_environment(&self.environment, &host_secrets);
+                process::sanitized_environment(&overrides, &host_secrets);
             let login = command.login.unwrap_or(true);
             let yield_time = duration_ms(
                 command.yield_time_ms,
