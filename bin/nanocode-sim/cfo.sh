@@ -284,6 +284,7 @@ default_table='
 1 canary_antigravity_revision_forgotten canary:8 --scenario antigravity_durable --mutation antigravity_revision_forgotten
 1 canary_antigravity_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_origin_missing
 1 canary_antigravity_compaction_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_origin_missing
+1 canary_antigravity_compaction_streamed canary:8 --scenario antigravity_durable --mutation antigravity_compaction_streamed
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
 1 canary_antigravity_close_ends_whole_shell canary:8 --scenario antigravity_durable --mutation antigravity_close_ends_whole_shell
 1 canary_antigravity_close_forgets_late_command canary:8 --scenario antigravity_durable --mutation antigravity_close_forgets_late_command

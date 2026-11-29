@@ -67,6 +67,7 @@ pub enum AntigravityMutation {
     RevisionForgotten,
     OriginMissing,
     CompactionOriginMissing,
+    CompactionStreamed,
     XhighAsHigh,
     HarnessDefaultsHigh,
     Gemini4OffersNone,
@@ -91,7 +92,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -102,6 +103,7 @@ impl AntigravityMutation {
         Self::RevisionForgotten,
         Self::OriginMissing,
         Self::CompactionOriginMissing,
+        Self::CompactionStreamed,
         Self::XhighAsHigh,
         Self::HarnessDefaultsHigh,
         Self::Gemini4OffersNone,
@@ -143,6 +145,7 @@ impl AntigravityMutation {
             Self::RevisionForgotten => "antigravity_revision_forgotten",
             Self::OriginMissing => "antigravity_origin_missing",
             Self::CompactionOriginMissing => "antigravity_compaction_origin_missing",
+            Self::CompactionStreamed => "antigravity_compaction_streamed",
             Self::XhighAsHigh => "antigravity_xhigh_as_high",
             Self::HarnessDefaultsHigh => "antigravity_harness_defaults_high",
             Self::Gemini4OffersNone => "antigravity_gemini4_offers_none",
@@ -179,6 +182,7 @@ impl AntigravityMutation {
             Self::RevisionForgotten => Production::RevisionForgotten,
             Self::OriginMissing => Production::OriginMissing,
             Self::CompactionOriginMissing => Production::CompactionOriginMissing,
+            Self::CompactionStreamed => Production::CompactionStreamed,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -217,6 +221,7 @@ impl AntigravityMutation {
             | Self::RevisionForgotten
             | Self::OriginMissing
             | Self::CompactionOriginMissing
+            | Self::CompactionStreamed
             | Self::XhighAsHigh
             | Self::HarnessDefaultsHigh
             | Self::SteerJoinsResponses

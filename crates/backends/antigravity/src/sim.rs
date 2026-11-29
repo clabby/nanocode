@@ -13,6 +13,7 @@ pub enum Mutation {
     RevisionForgotten,
     OriginMissing,
     CompactionOriginMissing,
+    CompactionStreamed,
     XhighAsHigh,
     HarnessDefaultsHigh,
     SteerJoinsResponses,
