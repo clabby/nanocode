@@ -782,6 +782,7 @@ impl CodeModeRuntime {
             instruction_revision: context.instruction_revision,
             model: context.model.clone(),
             session_id: context.session_id.clone(),
+            root_session_id: context.root_session_id.clone(),
             call_id: journal.origin_call_id.clone(),
             turn_id: context.turn_id.clone(),
             history: Arc::clone(&context.history),
@@ -3899,6 +3900,7 @@ async fn execute_nested_call(
         context.output_token_budget(),
     )
     .with_shared_history(&owned.history)
+    .with_root_session_id(Some(context.root_session_id()))
     .with_instruction_revision(context.instruction_revision())
     .with_host_context(context.host_context())
     .with_turn_id(context.turn_id())

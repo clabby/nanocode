@@ -21,6 +21,9 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 const ROOT: &str = "/w";
 const HAND: &str = "workspace";
 const SESSION: &str = "session";
+const ROOT_SESSION: &str = "root-session";
+const ENVIRONMENT_SCRIPT: &str =
+    "printf '%s %s' \"$NANOCODE_SESSION_ID\" \"$NANOCODE_ROOT_SESSION_ID\"";
 const FILES: [&str; 5] = ["a.txt", "b.txt", "d/c.txt", "d/e/f.txt", "n.txt"];
 const SHELL_FILES: [&str; 3] = ["a.txt", "b.txt", "n.txt"];
 const PIECES: [&str; 5] = ["a", "b", "ab", "\n", "c"];
@@ -34,15 +37,17 @@ pub enum WorkspaceHostMutation {
     RunsTwice,
     ExitIgnored,
     WriteSkipsParents,
+    HandEnvironmentIgnored,
 }
 
 impl WorkspaceHostMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::None,
         Self::ReadTruncates,
         Self::RunsTwice,
         Self::ExitIgnored,
         Self::WriteSkipsParents,
+        Self::HandEnvironmentIgnored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -58,6 +63,7 @@ impl WorkspaceHostMutation {
             Self::RunsTwice => "runs_twice",
             Self::ExitIgnored => "exit_ignored",
             Self::WriteSkipsParents => "write_skips_parents",
+            Self::HandEnvironmentIgnored => "hand_environment_ignored",
         }
     }
 
@@ -77,6 +83,14 @@ impl WorkspaceHostMutation {
             Self::RunsTwice => Rule::RunsTwice,
             Self::ExitIgnored => Rule::ExitIgnored,
             Self::WriteSkipsParents => Rule::WriteSkipsParents,
+            Self::HandEnvironmentIgnored => Rule::None,
+        }
+    }
+
+    const fn claude(self) -> nanocode::claude::sim::Mutation {
+        match self {
+            Self::HandEnvironmentIgnored => nanocode::claude::sim::Mutation::HandEnvironmentIgnored,
+            _ => nanocode::claude::sim::Mutation::None,
         }
     }
 }
@@ -259,6 +273,22 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
             built.registered_tools().cloned(),
         );
         workspace_sim::mutate(mutation.rule());
+        nanocode::claude::sim::mutate(mutation.claude());
+        let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
+            .with_root_session_id(Some(ROOT_SESSION));
+        let environment = host
+            .call("Bash", json!({"command": ENVIRONMENT_SCRIPT}), calling)
+            .await;
+        let reported = serde_json::from_str::<Value>(&text(&environment))
+            .ok()
+            .and_then(|said| said.get("stdout").and_then(Value::as_str).map(str::to_owned));
+        let expected = format!("{SESSION} {ROOT_SESSION}");
+        if reported.as_deref() != Some(expected.as_str()) {
+            return Err(format!(
+                "hand_environment: a Bash call from session {SESSION} of root {ROOT_SESSION} on a shared hand saw {reported:?}, not {expected:?}"
+            ));
+        }
+        digest = fnv(digest, expected.as_bytes());
         let mut model: BTreeMap<&'static str, String> = BTreeMap::new();
         for op in 0..ops {
             let step = format!("step-{op}");
@@ -447,6 +477,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
     })
     .err();
     workspace_sim::mutate(Rule::None);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     WorkspaceHostOutcome {
         digest,
         wrong,
@@ -458,6 +489,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
 fn run_seed(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         workspace_sim::mutate(Rule::None);
+        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
         let message = panic
             .downcast_ref::<String>()
             .cloned()

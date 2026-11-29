@@ -8,7 +8,8 @@ use crate::{
 };
 use nanocode_agent_core::{AgentHandle, NanocodeError, Result};
 use nanocode_tool_host::{
-    ToolContext, ToolDefinition as RuntimeDefinition, ToolInput, ToolOutput, Tools,
+    SessionEnvironment, ToolContext, ToolDefinition as RuntimeDefinition, ToolInput, ToolOutput,
+    Tools,
     contract::{ToolOutputBody, ToolOutputContent},
     embedded::{
         CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
@@ -18,6 +19,16 @@ use nanocode_tool_host::{
 use serde_json::{Value, json};
 
 const SURFACED_DOCUMENTS: usize = 4;
+
+pub(crate) fn calling_session(
+    fixed: Option<&SessionEnvironment>,
+    context: ToolContext<'_>,
+) -> Option<SessionEnvironment> {
+    fixed.cloned().or_else(|| {
+        (!crate::sim::mutated(crate::sim::Mutation::HandEnvironmentIgnored))
+            .then(|| SessionEnvironment::new(context.session_id(), context.root_session_id()))
+    })
+}
 
 fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
     type Schema = (std::time::Duration, Arc<Value>);
@@ -846,6 +857,7 @@ fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -
         &[],
         usize::MAX,
     )
+    .with_root_session_id(Some(&invocation.root_session_id))
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision)

@@ -63,6 +63,7 @@ enum History<'a> {
 pub struct ToolContext<'a> {
     model: &'a str,
     session_id: &'a str,
+    root_session_id: Option<&'a str>,
     call_id: &'a str,
     turn_id: Option<&'a str>,
     deferred_output: bool,
@@ -107,6 +108,7 @@ impl<'a> ToolContext<'a> {
         Self {
             model,
             session_id,
+            root_session_id: None,
             call_id,
             turn_id: None,
             deferred_output: false,
@@ -199,6 +201,20 @@ impl<'a> ToolContext<'a> {
     #[must_use]
     pub const fn session_id(self) -> &'a str {
         self.session_id
+    }
+
+    #[must_use]
+    pub const fn with_root_session_id(mut self, root_session_id: Option<&'a str>) -> Self {
+        self.root_session_id = root_session_id;
+        self
+    }
+
+    #[must_use]
+    pub const fn root_session_id(self) -> &'a str {
+        match self.root_session_id {
+            Some(root_session_id) => root_session_id,
+            None => self.session_id,
+        }
     }
 
     #[must_use]
