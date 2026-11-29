@@ -311,6 +311,14 @@ impl ModelRun {
                 Ok(ModelTurnOutcome::Cancelled(checkpoint))
             }
             Err(error) => {
+                let error = if error
+                    .responses_error()
+                    .is_some_and(ResponsesError::is_interrupted)
+                {
+                    NanocodeError::TurnStopped
+                } else {
+                    error
+                };
                 if self.execution_steps.is_some()
                     && error.execution_policy_disposition()
                         == Some(crate::ExecutionPolicyDisposition::Reopen)

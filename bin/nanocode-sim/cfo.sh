@@ -275,6 +275,9 @@ default_table='
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held
 1 canary_request_close_owned_cancel_closes canary:8 --scenario request_close --mutation owned_cancel_closes
 1 canary_request_close_cancel_hold_kept canary:8 --scenario request_close --mutation subagents_cancel_hold_kept
+4 host_interrupt pass --scenario host_interrupt
+2 host_interrupt_twice pass --scenario host_interrupt --twice
+1 canary_host_interrupt_ignored canary:8 --scenario host_interrupt --mutation interrupt_ignored
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results

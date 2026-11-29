@@ -958,6 +958,7 @@ impl State {
                     .filter(|_| policy.pages_messages()),
             )?),
             Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
+            Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
             Err(NanocodeError::Response(error)) if error.retryable() => {
                 Settlement::FailAttempt(error.to_string())
             }

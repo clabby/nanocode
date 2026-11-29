@@ -101,6 +101,7 @@ pub struct Error {
     retryable: bool,
     timeout: bool,
     unsent: bool,
+    interrupted: bool,
 }
 
 impl Error {
@@ -111,6 +112,7 @@ impl Error {
             retryable: false,
             timeout: false,
             unsent: false,
+            interrupted: false,
         }
     }
 
@@ -133,6 +135,12 @@ impl Error {
     }
 
     #[must_use]
+    pub const fn interrupted(mut self, interrupted: bool) -> Self {
+        self.interrupted = interrupted;
+        self
+    }
+
+    #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
     }
@@ -150,6 +158,11 @@ impl Error {
     #[must_use]
     pub const fn is_unsent(&self) -> bool {
         self.unsent
+    }
+
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted && !crate::sim::mutated(crate::sim::Mutation::InterruptIgnored)
     }
 }
 
