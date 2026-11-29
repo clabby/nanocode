@@ -532,9 +532,13 @@ struct Stream {
     kind: Streamed,
     key: String,
     origin: Origin,
+    offset: usize,
+    pending: Option<Pending>,
+}
+
+struct Pending {
     event: AgentEvent,
     text: String,
-    offset: usize,
 }
 
 enum Role {
@@ -643,14 +647,6 @@ fn rewritten(
     Ok(event)
 }
 
-impl Stream {
-    fn merged(&self) -> Result<SessionEvent, serde_json::Error> {
-        Ok(self
-            .origin
-            .event(rewritten(&self.event, Some(&self.text), self.offset)?))
-    }
-}
-
 fn stream(
     streams: &mut Vec<Stream>,
     scope: Scope,
@@ -674,18 +670,31 @@ fn stream(
                 kind,
                 key,
                 origin,
-                event: event.clone(),
-                text: String::new(),
                 offset: 0,
+                pending: None,
             });
             streams.len() - 1
         }
     };
     let entry = &mut streams[index];
-    let offset = entry.offset + utf16_len(&entry.text);
-    entry.text.push_str(text);
+    let offset = entry.offset
+        + entry
+            .pending
+            .as_ref()
+            .map_or(0, |pending| utf16_len(&pending.text));
     let live = rewritten(&event, None, offset)?;
-    entry.event = event;
+    match &mut entry.pending {
+        Some(pending) => {
+            pending.text.push_str(text);
+            pending.event = event;
+        }
+        None => {
+            entry.pending = Some(Pending {
+                event,
+                text: text.to_owned(),
+            })
+        }
+    }
     Ok(entry.origin.event(live))
 }
 
@@ -696,14 +705,24 @@ fn flush(
     ends_run: bool,
 ) -> Result<Vec<SessionEvent>, serde_json::Error> {
     let mut merged = Vec::new();
-    for entry in streams.iter_mut().filter(|entry| {
-        entry.scope == *scope
-            && kind.is_none_or(|kind| entry.kind == kind)
-            && !entry.text.is_empty()
-    }) {
-        merged.push(entry.merged()?);
-        entry.offset += utf16_len(&entry.text);
-        entry.text.clear();
+    for entry in streams
+        .iter_mut()
+        .filter(|entry| entry.scope == *scope && kind.is_none_or(|kind| entry.kind == kind))
+    {
+        let Some(pending) = entry
+            .pending
+            .as_ref()
+            .filter(|pending| !pending.text.is_empty())
+        else {
+            continue;
+        };
+        merged.push(entry.origin.event(rewritten(
+            &pending.event,
+            Some(&pending.text),
+            entry.offset,
+        )?));
+        entry.offset += utf16_len(&pending.text);
+        entry.pending = None;
     }
     if ends_run {
         streams.retain(|entry| entry.scope != *scope);
