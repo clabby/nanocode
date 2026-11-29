@@ -339,6 +339,11 @@ async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> 
 
 #[cfg(not(target_family = "wasm"))]
 fn map_layer_error(error: layer::Error) -> ResponsesError {
+    if error.is_interrupted() {
+        return ResponsesError::Interrupted {
+            detail: error.detail().to_owned(),
+        };
+    }
     ResponsesError::HttpRequest {
         retryable: error.is_retryable(),
         timeout: error.is_timeout(),
@@ -702,6 +707,7 @@ pub(crate) fn map_host_error(error: HostError) -> ResponsesError {
             retry_after,
             should_retry,
         } => ResponsesError::http_rejected(status, body, retry_after, should_retry),
+        HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
         HostError::Transport {
             detail,
             reconnectable,

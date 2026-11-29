@@ -60,13 +60,18 @@ pub enum HttpError {
         timeout: bool,
         unsent: bool,
     },
+    Interrupted {
+        detail: String,
+    },
     Json(serde_json::Error),
 }
 
 impl std::fmt::Display for HttpError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport { detail, .. } => write!(formatter, "{detail}"),
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => {
+                write!(formatter, "{detail}")
+            }
             Self::Json(value) => std::fmt::Display::fmt(value, formatter),
         }
     }
@@ -90,12 +95,20 @@ impl From<serde_json::Error> for HttpError {
 impl HttpError {
     #[must_use]
     pub const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Transport { unsent: true, .. })
+        matches!(
+            self,
+            Self::Transport { unsent: true, .. } | Self::Interrupted { .. }
+        )
     }
 }
 
 impl From<nanocode_http::layer::Error> for HttpError {
     fn from(error: nanocode_http::layer::Error) -> Self {
+        if error.is_interrupted() {
+            return Self::Interrupted {
+                detail: error.detail().to_owned(),
+            };
+        }
         Self::Transport {
             retryable: error.is_retryable(),
             timeout: error.is_timeout(),
@@ -117,6 +130,7 @@ impl From<HttpError> for nanocode_http::layer::Error {
                 .retryable(retryable)
                 .timeout(timeout)
                 .unsent(unsent),
+            HttpError::Interrupted { detail } => Self::new(detail).unsent(true).interrupted(true),
             HttpError::Json(error) => Self::new(error.to_string()),
         }
     }

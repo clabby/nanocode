@@ -57,6 +57,9 @@ impl BackendFailure for ModelFailure {
 }
 
 fn model_error(error: &ClientError) -> NanocodeError {
+    if matches!(error, ClientError::Interrupted(_)) {
+        return NanocodeError::TurnStopped;
+    }
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
         retryable: error.retryable(),
@@ -485,6 +488,7 @@ impl Inner {
             &[],
             usize::MAX,
         )
+        .with_root_session_id(Some(self.config.lineage.root_session_id.as_str()))
         .with_turn_id(Some(&turn.id))
         .with_instruction_revision(revision)
         .with_host_context(host_context)

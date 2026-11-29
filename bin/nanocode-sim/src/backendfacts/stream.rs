@@ -75,7 +75,7 @@ impl HttpTransport for SlowWire {
     }
 }
 
-fn event_stream() -> nanocode_http::types::HeaderMap {
+pub(super) fn event_stream() -> nanocode_http::types::HeaderMap {
     let mut headers = nanocode_http::types::HeaderMap::new();
     headers.insert(
         nanocode_http::types::header::CONTENT_TYPE,

@@ -508,6 +508,13 @@ impl Inner {
                     }
                 };
             }
+            Ended::Finished(Err(NanocodeError::TurnStopped)) => {
+                self.save(&self.settled_state());
+                let written = owner
+                    .fail_attempt(id.clone(), NanocodeError::TurnStopped.to_string())
+                    .await;
+                (written.map(|()| Err(NanocodeError::TurnStopped)), false)
+            }
             Ended::Finished(Err(NanocodeError::Response(error))) if error.retryable() => {
                 let message = error.to_string();
                 self.save(&self.settled_state());

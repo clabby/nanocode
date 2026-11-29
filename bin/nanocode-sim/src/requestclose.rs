@@ -395,7 +395,7 @@ async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>, inbox: &Arc<Inbox>) -> Result<
     })
 }
 
-async fn pumped<T>(pump: &mut HostFuture<'static, ()>, work: impl Future<Output = T>) -> T {
+pub(crate) async fn pumped<T>(pump: &mut HostFuture<'static, ()>, work: impl Future<Output = T>) -> T {
     let mut work = pin!(work);
     let mut pumping = true;
     std::future::poll_fn(|context| {
