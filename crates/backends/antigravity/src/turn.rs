@@ -57,6 +57,9 @@ impl BackendFailure for ModelFailure {
 }
 
 fn model_error(error: &ClientError) -> NanocodeError {
+    if matches!(error, ClientError::Interrupted(_)) {
+        return NanocodeError::TurnStopped;
+    }
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
         retryable: error.retryable(),

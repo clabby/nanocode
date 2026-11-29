@@ -1,5 +1,6 @@
 pub mod layer;
 pub mod parse;
+pub mod sim;
 pub mod types;
 
 #[cfg(not(target_family = "wasm"))]
