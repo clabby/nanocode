@@ -464,6 +464,7 @@ impl Inner {
             &[],
             usize::MAX,
         )
+        .with_root_session_id(Some(self.config.lineage.root_session_id.as_str()))
         .with_turn_id(Some(&turn.id))
         .with_instruction_revision(revision)
         .with_host_context(host_context)
