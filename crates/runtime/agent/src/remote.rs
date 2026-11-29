@@ -2,8 +2,8 @@ use std::sync::{Arc, Weak};
 
 use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily,
-    Lineage, ModelSelection, NanocodeError, Origin, Result, SessionCheckpoint, SpawnOptions,
-    Thinking, TurnResult,
+    Lineage, ModelSelection, NanocodeError, Origin, ReasoningMode, Result, SessionCheckpoint,
+    SpawnOptions, Thinking, TurnResult,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, LifecycleBackend,
@@ -23,6 +23,7 @@ pub struct ChildSpec {
     pub host_context: Option<Arc<str>>,
     pub lineage: Lineage,
     pub model: ModelSelection,
+    pub reasoning_mode: ReasoningMode,
     pub restored: bool,
     pub session_id: Arc<str>,
     pub thinking: Thinking,
@@ -71,6 +72,7 @@ struct Child {
     host_context: Option<Arc<str>>,
     lineage: Lineage,
     model: ModelSelection,
+    reasoning_mode: ReasoningMode,
     thinking: Thinking,
     tools: Arc<Vec<Arc<dyn Tool>>>,
 }
@@ -112,7 +114,7 @@ impl RemoteChildren {
     }
 
     pub(crate) fn factory(self: &Arc<Self>) -> Arc<dyn AgentFactory> {
-        Arc::new(ChildFactory(Arc::clone(self)))
+        Arc::new(ChildFactory(Arc::downgrade(self)))
     }
 
     pub(crate) fn set_spawn_factory(&self, factory: Arc<dyn AgentFactory>) {
@@ -130,6 +132,13 @@ impl RemoteChildren {
     #[must_use]
     pub fn contains(&self, session_id: &str) -> bool {
         self.children.contains_key(session_id)
+    }
+
+    #[must_use]
+    pub fn tools(&self, session_id: &str) -> Option<Vec<Arc<dyn Tool>>> {
+        self.children
+            .get(session_id)
+            .map(|child| child.tools.as_ref().clone())
     }
 
     pub fn publish(&self, session_id: &str, kind: AgentEventKind, payload: Arc<RawValue>) -> bool {
@@ -177,7 +186,7 @@ impl RemoteChildren {
         let mut handle = AgentHandle::new(
             Arc::clone(&session_id),
             spec.model.clone(),
-            Arc::new(ChildFactory(Arc::clone(&self))) as Arc<dyn AgentFactory>,
+            Arc::new(ChildFactory(Arc::downgrade(&self))) as Arc<dyn AgentFactory>,
         )
         .with_root_session_id(spec.lineage.root_session_id.as_str());
         if let Some(factory) = Option::clone(&self.spawn_factory.get()) {
@@ -202,6 +211,7 @@ impl RemoteChildren {
             host_context: spec.host_context.clone(),
             lineage: spec.lineage.clone(),
             model: spec.model.clone(),
+            reasoning_mode: spec.reasoning_mode,
             thinking: spec.thinking,
             tools: Arc::new(tools),
         };
@@ -264,6 +274,7 @@ impl RemoteChildren {
         let thinking = options.selected_thinking().ok_or_else(|| {
             NanocodeError::InvalidRequest("a remote child requires a resolved effort".into())
         })?;
+        let reasoning_mode = options.selected_reasoning_mode().unwrap_or_default();
         let session_id: Arc<str> = options
             .session_id
             .clone()
@@ -279,6 +290,7 @@ impl RemoteChildren {
             host_context,
             lineage,
             model,
+            reasoning_mode,
             restored,
             session_id,
             thinking,
@@ -296,6 +308,7 @@ impl RemoteChildren {
             host_context,
             lineage: checkpoint.lineage().clone(),
             model: checkpoint.model(),
+            reasoning_mode: checkpoint.reasoning_mode(),
             restored: true,
             session_id: checkpoint.session_id().into(),
             thinking: checkpoint.thinking(),
@@ -316,7 +329,13 @@ impl nanocode_tool_contracts::ToolCollection for SharedTools {
     }
 }
 
-struct ChildFactory(Arc<RemoteChildren>);
+struct ChildFactory(Weak<RemoteChildren>);
+
+impl ChildFactory {
+    fn children(&self) -> Result<Arc<RemoteChildren>> {
+        self.0.upgrade().ok_or(NanocodeError::TurnStopped)
+    }
+}
 
 impl AgentFactory for ChildFactory {
     fn spawn(
@@ -325,7 +344,8 @@ impl AgentFactory for ChildFactory {
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(Arc::clone(&self.0).spawn(parent, options, host_context))
+        let children = self.children();
+        Box::pin(async move { children?.spawn(parent, options, host_context).await })
     }
 
     fn respawn(
@@ -334,18 +354,17 @@ impl AgentFactory for ChildFactory {
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
     ) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
-        Some(Box::pin(Arc::clone(&self.0).respawn(
-            parent,
-            options,
-            host_context,
-        )))
+        let children = self.children();
+        Some(Box::pin(async move {
+            children?.respawn(parent, options, host_context).await
+        }))
     }
 
     fn settings(&self, parent: AgentHandle) -> BackendFuture<Result<(ModelSelection, Thinking)>> {
         let settings = self
-            .0
-            .children
-            .get(parent.session_id())
+            .children()
+            .ok()
+            .and_then(|children| children.children.get(parent.session_id()))
             .map(|child| (child.model, child.thinking))
             .ok_or_else(|| {
                 NanocodeError::InvalidRequest(format!("no remote child {}", parent.session_id()))
@@ -359,7 +378,8 @@ impl AgentFactory for ChildFactory {
         checkpoint: SessionCheckpoint,
         host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(Arc::clone(&self.0).restore(checkpoint, host_context))
+        let children = self.children();
+        Box::pin(async move { children?.restore(checkpoint, host_context).await })
     }
 }
 
@@ -535,7 +555,8 @@ impl LifecycleBackend for RemoteBackend {
             None,
             true,
             json!({ REMOTE_MARKER: true }),
-        );
+        )
+        .with_reasoning_mode(self.child.reasoning_mode);
         Box::pin(async move { Ok(checkpoint) })
     }
 

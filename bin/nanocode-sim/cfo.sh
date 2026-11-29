@@ -156,6 +156,7 @@ default_table='
 1 canary_http_real_elapsed canary:40 --scenario runtime --store kv --wire http --twice --mutation http-real-elapsed
 1 canary_child_acks_early canary:1000 --scenario runtime --children remote --mutation child-acks-early
 1 canary_child_adopts_turn canary:400 --scenario runtime --children remote --mutation child-adopts-turn
+1 canary_cross_family_stays_native canary:100 --scenario runtime --children remote --mutation cross-family-stays-native
 4 runtime_log pass --scenario runtime --store log
 4 runtime_log_board pass --scenario runtime --store log --subagents-board
 1 runtime_board_pinned_claim_terminal pass --scenario runtime --subagents-board --seed 1795172135120000028

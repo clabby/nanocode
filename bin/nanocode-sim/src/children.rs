@@ -39,12 +39,14 @@ const SPAWN_PPM: u64 = 500_000;
 const MESSAGE_PPM: u64 = 500_000;
 const MESSAGE_PEERS: usize = 2;
 const OUTPUT_BUDGET: usize = 16_384;
+const CODEX_CHILD_MODEL: &str = "gpt-6-luna";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildMutation {
     None,
     AcksEarly,
     AdoptsTurn,
+    CrossFamilyStaysNative,
     ForgetsNotice,
     ForgetsSpawns,
     RegionKeepsStale,
@@ -58,6 +60,7 @@ impl ChildMutation {
         match name {
             "child-acks-early" => Some(Self::AcksEarly),
             "child-adopts-turn" => Some(Self::AdoptsTurn),
+            "cross-family-stays-native" => Some(Self::CrossFamilyStaysNative),
             "child-forgets-notice" => Some(Self::ForgetsNotice),
             "coordinator-forgets-spawns" => Some(Self::ForgetsSpawns),
             "region-keeps-stale" => Some(Self::RegionKeepsStale),
@@ -73,6 +76,7 @@ impl ChildMutation {
             Self::None => "none",
             Self::AcksEarly => "child-acks-early",
             Self::AdoptsTurn => "child-adopts-turn",
+            Self::CrossFamilyStaysNative => "cross-family-stays-native",
             Self::ForgetsNotice => "child-forgets-notice",
             Self::ForgetsSpawns => "coordinator-forgets-spawns",
             Self::RegionKeepsStale => "region-keeps-stale",
@@ -82,7 +86,7 @@ impl ChildMutation {
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +345,12 @@ impl SimChildren {
         faults: ChildFaults,
         mutation: ChildMutation,
     ) -> Arc<Self> {
+        nanocode::router_sim::mutate(match mutation {
+            ChildMutation::CrossFamilyStaysNative => {
+                nanocode::router_sim::Mutation::CrossFamilyStaysNative
+            }
+            _ => nanocode::router_sim::Mutation::None,
+        });
         Arc::new(Self {
             seed,
             clock,
@@ -750,7 +760,11 @@ impl SimChildren {
         match step {
             Step::Spawn(tasks) => {
                 for (number, task) in tasks.iter().enumerate() {
-                    let input = json!({"role": "worker", "task": task, "harness": null, "model": null, "thinking": null, "reasoning_mode": null, "output_contract": {"kind": "string"}});
+                    let (harness, model) = match number % 2 {
+                        0 => (Value::Null, Value::Null),
+                        _ => (json!("codex"), json!(CODEX_CHILD_MODEL)),
+                    };
+                    let input = json!({"role": "worker", "task": task, "harness": harness, "model": model, "thinking": null, "reasoning_mode": null, "output_contract": {"kind": "string"}});
                     let spawned = self
                         .tool(
                             session,
@@ -765,6 +779,14 @@ impl SimChildren {
                         "child {label} spawn_agent -> {}",
                         short(&format!("{spawned:?}"))
                     ));
+                    if let Err(error) = &spawned
+                        && error.contains(crate::whole::WORKSPACE)
+                    {
+                        self.world.wrong(format!(
+                            "remote_cross_family_native: {label} built its {} child in the parent: {error}",
+                            harness.as_str().unwrap_or("default")
+                        ));
+                    }
                     let Some(id) = spawned
                         .ok()
                         .and_then(|output| output.get("agent_id").and_then(Value::as_u64))

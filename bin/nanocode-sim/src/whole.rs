@@ -591,6 +591,40 @@ fn claude(wire: &Wire) -> Result<ClaudeClient, String> {
     }
 }
 
+pub const WORKSPACE: &str = "/nonexistent/nanocode-sim";
+
+fn codex(world: &Arc<World>) -> Result<nanocode::CodexHarness, String> {
+    let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+        .api_base_url(ENDPOINT)
+        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+        .http_layer(CodexUnreachable(Arc::clone(world)))
+        .model(nanocode::codex::Model::Luna)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))?;
+    Ok(nanocode::CodexHarness::new(openai))
+}
+
+struct CodexUnreachable(Arc<World>);
+
+impl nanocode::http::Layer for CodexUnreachable {
+    fn send<'a>(
+        &'a self,
+        _request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        self.0.wrong(
+            "remote_cross_family_native: a Codex child of a runtime with a child host ran in the parent"
+                .to_owned(),
+        );
+        Box::pin(async {
+            Err(nanocode::http::Error::new(
+                "a Codex child of this runtime runs on its child host only",
+            ))
+        })
+    }
+}
+
 fn runtime(
     store: SessionStore,
     parts: Option<&nanocode::turnlog::Parts>,
@@ -605,10 +639,11 @@ fn runtime(
         .configure(move |builder| Ok(builder.hedging(Arc::clone(&hedging))));
     let builder = Nanocode::builder()
         .claude(claude)
+        .openai(codex(world)?)
         .tools(tools(world, parts))
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(PathBuf::from("/nonexistent/nanocode-sim"))
+        .workspace(PathBuf::from(WORKSPACE))
         .durability(store);
     let builder = match crate::boardagents::plane() {
         Some(plane) => builder.subagent_coordination(plane),

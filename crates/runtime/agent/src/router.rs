@@ -11,6 +11,28 @@ use nanocode_agent_core::{
 };
 
 pub(crate) type AgentResult = nanocode_agent_core::Result<(Agent, AgentEvents)>;
+
+pub mod sim {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Mutation {
+        None,
+        CrossFamilyStaysNative,
+    }
+
+    static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+    pub fn mutate(mutation: Mutation) {
+        MUTATION.store(mutation as u8, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn mutated(mutation: Mutation) -> bool {
+        MUTATION.load(Ordering::Relaxed) == mutation as u8
+    }
+}
 type Recipe = Arc<dyn Fn(HarnessRequest) -> BackendFuture<AgentResult> + Send + Sync>;
 
 #[derive(Clone)]
@@ -379,15 +401,31 @@ impl AgentFactory for RoutedFactory {
                 .tracked_one(async move {
                     parent.ensure_available().await?;
                     options.validate_harness()?;
-                    if options.selected_provider().is_none()
-                        && resolve_family(&parent, &options) == parent.harness_family()
-                    {
-                        if let Some(remote) = &inner.remote {
-                            return remote.spawn(parent, options, host_context).await;
+                    let same_family = resolve_family(&parent, &options) == parent.harness_family();
+                    let remote = inner.remote.as_ref().filter(|_| {
+                        same_family || !sim::mutated(sim::Mutation::CrossFamilyStaysNative)
+                    });
+                    if options.selected_provider().is_none() {
+                        match remote {
+                            Some(remote) if same_family => {
+                                return remote.spawn(parent, options, host_context).await;
+                            }
+                            Some(remote) => {
+                                let parent_model = parent.harness_model();
+                                let options = inner.resolve(
+                                    options,
+                                    parent_model.clone(),
+                                    parent_model.default_thinking(),
+                                )?;
+                                return remote.spawn(parent, options, host_context).await;
+                            }
+                            None if same_family => {
+                                return parent
+                                    .spawn_native_with_host_context(options, host_context)
+                                    .await;
+                            }
+                            None => {}
                         }
-                        return parent
-                            .spawn_native_with_host_context(options, host_context)
-                            .await;
                     }
 
                     let parent_model = parent.harness_model();
@@ -410,10 +448,11 @@ impl AgentFactory for RoutedFactory {
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
     ) -> Option<BackendFuture<AgentResult>> {
-        let remote = self.inner.remote.clone().filter(|_| {
-            options.selected_provider().is_none()
-                && resolve_family(&parent, &options) == parent.harness_family()
-        })?;
+        let remote = self
+            .inner
+            .remote
+            .clone()
+            .filter(|_| options.selected_provider().is_none())?;
         let respawn = remote.respawn(parent.clone(), options.clone(), host_context)?;
         let inner = Arc::clone(&self.inner);
         Some(Box::pin(async move {

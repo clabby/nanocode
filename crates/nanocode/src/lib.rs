@@ -256,7 +256,9 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
 }
 pub type NanocodeBuilder<B = nanocode_agent::Unselected> =
     nanocode_agent::RuntimeBuilder<B, Defaults>;
-pub use nanocode_agent::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
+pub use nanocode_agent::{
+    ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren, router_sim,
+};
 pub use nanocode_agent::{
     DurableOutcome, EventSink, PromptRejection, SessionEvent, SessionEvents, SpawnBuilder,
     SubagentUpdates, Unselected, admit_prompt,

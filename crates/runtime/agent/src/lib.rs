@@ -7,6 +7,7 @@ mod handoff;
 mod one_log;
 mod remote;
 mod router;
+pub use router::sim as router_sim;
 mod runtime;
 mod session_events;
 mod session_log;
