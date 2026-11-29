@@ -144,6 +144,8 @@ default_table='
 2 executor_twice pass --scenario executor --twice
 8 capture pass --scenario capture
 2 capture_twice pass --scenario capture --twice
+1 shell_stop pass --scenario shell_stop
+1 canary_shell_stop_credits_attempt canary --scenario shell_stop --mutation credit_attempt
 1 canary_ack_buffered_admission canary --scenario turns --policy turnlog --mutation ack_buffered_admission
 1 canary_ack_buffered_result canary --scenario turns --policy turnlog --mutation ack_buffered_result
 1 canary_archive_drops_events canary --scenario turns --policy turnlog --event-bytes 32768 --mutation archive_drops_events
@@ -183,6 +185,7 @@ default_table='
 1 canary_hands_resume_waiting_only canary:350 --scenario hands --mutation resume_waiting_only
 4 workspace_host pass --scenario workspace_host
 1 canary_workspace_host_hand_environment_ignored canary:8 --scenario workspace_host --mutation hand_environment_ignored
+1 canary_workspace_host_shell_environment_dropped canary:8 --scenario workspace_host --mutation shell_environment_dropped
 8 workspace_stack pass --scenario workspace_stack
 2 workspace_stack_twice pass --scenario workspace_stack --twice
 1 canary_workspace_stack_torn_commit canary:200 --scenario workspace_stack --mutation torn_commit
@@ -308,6 +311,7 @@ default_table='
 1 canary_antigravity_default_tools_missing canary:8 --scenario antigravity_durable --mutation antigravity_default_tools_missing
 1 canary_antigravity_close_skipped canary:8 --scenario antigravity_durable --mutation antigravity_close_skipped
 1 canary_antigravity_steps_repeat canary:8 --scenario antigravity_durable --mutation antigravity_steps_repeat
+1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 4 inbox_stress pass --scenario inbox_stress
 2 inbox_stress_twice pass --scenario inbox_stress --twice
 1 canary_inbox_stress_cancel_skips_steer_guard canary:8 --scenario inbox_stress --mutation cancel_skips_steer_guard
@@ -725,6 +729,7 @@ default_table='
 1 canary_backend_facts_abandoned_persist_keeps_revision canary:20 --scenario backend_facts --mutation abandoned_persist_keeps_revision
 1 canary_backend_facts_lend_blocks_owner canary:20 --scenario backend_facts --mutation lend_blocks_owner
 1 canary_backend_facts_steer_waits_conversation canary:20 --scenario backend_facts --mutation steer_waits_conversation
+1 canary_backend_facts_code_only_tools_stay_static canary:8 --scenario backend_facts --mutation code_only_tools_stay_static
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored
