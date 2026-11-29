@@ -1,4 +1,4 @@
-use nanocode_home::SessionEnvironment;
+pub use nanocode_home::SessionEnvironment;
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -26,6 +26,7 @@ pub struct ExecCommand {
     pub caller: Option<String>,
     pub output_token_budget: Option<usize>,
     pub min_wait_ms: Option<u64>,
+    pub session: Option<SessionEnvironment>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,7 +58,14 @@ impl ExecCommand {
             caller: None,
             output_token_budget: None,
             min_wait_ms: None,
+            session: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: SessionEnvironment) -> Self {
+        self.session = Some(session);
+        self
     }
 
     #[must_use]
