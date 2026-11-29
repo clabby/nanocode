@@ -690,6 +690,16 @@ pub(super) fn request_response<'a>(
                 }
                 Err(error) => error,
             };
+            if matches!(
+                &error,
+                ClaudeError::Transport(crate::transport::HttpError::Interrupted { .. })
+            ) {
+                telemetry::fail_attempt(&attempt_span, &error, None, false);
+                return Err(ResponseFailure {
+                    error: NanocodeError::TurnStopped,
+                    recovery: None,
+                });
+            }
             if let (Some(thread), Some(turn)) = (thread, &turn)
                 && thread.update(|thread| thread.recover(turn, &error)) == ThreadRecovery::Resend
             {

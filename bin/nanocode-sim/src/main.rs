@@ -70,6 +70,7 @@ mod pgpool;
 mod plog;
 mod refusals;
 mod repocache;
+mod hostinterrupt;
 mod requestclose;
 mod resident;
 mod retention;
@@ -79,6 +80,8 @@ mod scans;
 mod scope;
 mod scripted;
 mod secrets;
+#[cfg(unix)]
+mod shellstop;
 mod server;
 mod simulate;
 mod slog;
@@ -179,6 +182,7 @@ use crate::{
     pgpool::{PgPoolMutation, PgPoolStats},
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
+    hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     retention::{RetentionMutation, RetentionStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
@@ -226,6 +230,7 @@ enum Scenario {
     LongThread,
     Retention,
     RequestClose,
+    HostInterrupt,
     SteerCarry,
     AntigravityDurable,
     InboxStress,
@@ -306,6 +311,7 @@ struct Args {
     long_thread: LongThreadMutation,
     retention: RetentionMutation,
     request_close: RequestCloseMutation,
+    host_interrupt: HostInterruptMutation,
     tasks: TasksMutation,
     board: BoardMutation,
     controlplane: ControlplaneMutation,
@@ -369,7 +375,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -383,6 +389,7 @@ fn usage() -> ExitCode {
        long_thread: [--mutation {}]
        retention: [--mutation {}]
        request_close: [--mutation {}]
+       host_interrupt: [--mutation {}]
        capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]
        executor: [--mutation {}]
        dns: [--mutation cut_answer|drop_search]
@@ -445,6 +452,7 @@ fn usage() -> ExitCode {
         LongThreadMutation::names(),
         RetentionMutation::names(),
         requestclose::names(),
+        HostInterruptMutation::names(),
         TasksMutation::names(),
         BoardMutation::names(),
         CostMutation::names(),
@@ -547,6 +555,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
+    let mut host_interrupt = HostInterruptMutation::None;
     let mut tasks = TasksMutation::None;
     let mut board = BoardMutation::None;
     let mut controlplane = ControlplaneMutation::None;
@@ -676,6 +685,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "long_thread" => Scenario::LongThread,
                     "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
+                    "host_interrupt" => Scenario::HostInterrupt,
                     "steer_carry" => Scenario::SteerCarry,
                     "antigravity_durable" => Scenario::AntigravityDurable,
                     "inbox_stress" => Scenario::InboxStress,
@@ -775,6 +785,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Executor, Some(name)) => tasks = TasksMutation::parse(name)?,
         (Scenario::RequestClose, Some(name)) => {
             request_close = RequestCloseMutation::parse(name)?;
+        }
+        (Scenario::HostInterrupt, Some(name)) => {
+            host_interrupt = HostInterruptMutation::parse(name)?;
         }
         (Scenario::SteerCarry, Some(name)) => steer_carry = CarryMutation::parse(name)?,
         (Scenario::AntigravityDurable, Some(name)) => {
@@ -891,6 +904,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         long_thread,
         retention,
         request_close,
+        host_interrupt,
         tasks,
         board,
         controlplane,
@@ -1003,6 +1017,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::RequestClose {
         return requestclose::replay(seed, args.request_close);
+    }
+    if args.scenario == Scenario::HostInterrupt {
+        return hostinterrupt::replay(seed, args.host_interrupt);
     }
     if args.scenario == Scenario::SteerCarry {
         return steercarry::replay(seed, args.steer_carry);
@@ -1497,6 +1514,7 @@ fn mutations() -> ExitCode {
     add("long_thread", LongThreadMutation::names());
     add("retention", RetentionMutation::names());
     add("request_close", requestclose::names());
+    add("host_interrupt", HostInterruptMutation::names());
     add("executor", TasksMutation::names());
     add("board", BoardMutation::names());
     add("controlplane", ControlplaneMutation::names());
@@ -1551,6 +1569,7 @@ fn mutations() -> ExitCode {
         add("alloc", alloc::AllocMutation::names());
         add("egress", egress::EgressMutation::names());
         add("capture", capture::CaptureMutation::names());
+        add("shell_stop", "credit_attempt".to_owned());
     }
     #[cfg(target_os = "linux")]
     add("dns", dns::DnsMutation::names());
@@ -1596,6 +1615,7 @@ struct Totals {
     long_thread_totals: LongThreadStats,
     retention_totals: RetentionStats,
     request_close_totals: RequestCloseStats,
+    host_interrupt_totals: HostInterruptStats,
     steer_carry_totals: CarryStats,
     antigravity_durable_totals: AntigravityStats,
     inbox_stress_totals: InboxStressStats,
@@ -1670,6 +1690,7 @@ impl Totals {
         self.long_thread_totals.add(&other.long_thread_totals);
         self.retention_totals.add(&other.retention_totals);
         self.request_close_totals.add(&other.request_close_totals);
+        self.host_interrupt_totals.add(&other.host_interrupt_totals);
         self.steer_carry_totals.add(&other.steer_carry_totals);
         self.antigravity_durable_totals
             .add(&other.antigravity_durable_totals);
@@ -1810,6 +1831,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.request_close_totals,
+        ),
+        Scenario::HostInterrupt => hostinterrupt::judge(
+            seed,
+            args.host_interrupt,
+            args.twice,
+            args.options.verbose,
+            &mut totals.host_interrupt_totals,
         ),
         Scenario::SteerCarry => steercarry::judge(
             seed,
@@ -2292,6 +2320,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args
+        .windows(2)
+        .any(|pair| pair == ["--scenario", "shell_stop"])
+    {
+        return shellstop::run(&args);
+    }
     if args == ["--tidy"] {
         return tidy();
     }
@@ -2342,6 +2377,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Retention && args.retention != RetentionMutation::None)
         || (args.scenario == Scenario::RequestClose
             && args.request_close != RequestCloseMutation::None)
+        || (args.scenario == Scenario::HostInterrupt
+            && args.host_interrupt != HostInterruptMutation::None)
         || (args.scenario == Scenario::Executor && args.tasks != TasksMutation::None)
         || (args.scenario == Scenario::Board && args.board != BoardMutation::None)
         || (args.scenario == Scenario::Controlplane
@@ -2466,6 +2503,7 @@ fn main() -> ExitCode {
         long_thread_totals,
         retention_totals,
         request_close_totals,
+        host_interrupt_totals,
         steer_carry_totals,
         antigravity_durable_totals,
         inbox_stress_totals,
@@ -2606,6 +2644,16 @@ fn main() -> ExitCode {
             args.twice,
             args.request_close,
             &request_close_totals,
+        );
+    }
+    if args.scenario == Scenario::HostInterrupt {
+        return hostinterrupt::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.host_interrupt,
+            &host_interrupt_totals,
         );
     }
     if args.scenario == Scenario::SteerCarry {

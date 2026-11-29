@@ -127,6 +127,10 @@ pub enum ResponsesError {
         should_retry: Option<bool>,
     },
 
+    Interrupted {
+        detail: String,
+    },
+
     InvalidSseUtf8 {
         detail: String,
     },
@@ -223,6 +227,12 @@ impl std::fmt::Display for ResponsesError {
                 formatter,
                 "Responses HTTPS request was rejected with HTTP {status}: {body}"
             ),
+            Self::Interrupted { detail } => {
+                write!(
+                    formatter,
+                    "the host stopped the Responses request: {detail}"
+                )
+            }
             Self::InvalidSseUtf8 { detail } => write!(
                 formatter,
                 "Responses HTTPS stream contained invalid UTF-8: {detail}"
@@ -435,9 +445,15 @@ impl ResponsesError {
             Self::HttpRejected { status: 429, .. } => "https_rate_limit",
             Self::HttpRejected { status, .. } if (500..=599).contains(status) => "https_server",
             Self::HttpRejected { .. } => "https_rejected",
+            Self::Interrupted { .. } => "interrupted",
             Self::InvalidSseUtf8 { .. } => "invalid_sse_utf8",
             Self::GatewayUnsupported { .. } => "gateway_unsupported",
         }
+    }
+
+    #[must_use]
+    pub const fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
     }
 
     #[must_use]
@@ -701,6 +717,7 @@ impl ResponsesError {
             | Self::Closed { detail }
             | Self::MessageTooLarge { detail }
             | Self::HttpRequest { detail, .. }
+            | Self::Interrupted { detail }
             | Self::InvalidSseUtf8 { detail } => credentials.redact_in_place(detail),
             Self::HandshakeRejected { body, .. } | Self::HttpRejected { body, .. } => {
                 credentials.redact_in_place(body);
