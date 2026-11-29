@@ -587,12 +587,14 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         }
         _ => {}
     }
+    nanocode_durability_core::sim::release_state_formats(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
     }
     if world.wrong.read(Option::is_none) {
         cells_bounded(rng, world, shape);
     }
+    nanocode_durability_core::sim::release_state_formats(false);
 }
 
 fn compacted_turns(rng: &mut Rng, shape: Shape) -> Shape {

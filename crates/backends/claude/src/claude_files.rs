@@ -74,7 +74,11 @@ impl Tool for ClaudeFileTool {
                     .clone()
                     .with_read_token_budget(context.output_token_budget())
                     .with_model(context.model())
-                    .execute_output_in_session(&self.name, input, self.session.clone())
+                    .execute_output_in_session(
+                        &self.name,
+                        input,
+                        crate::claude_tools::calling_session(self.session.as_ref(), context),
+                    )
                     .await
                 {
                     Ok(output) => output,

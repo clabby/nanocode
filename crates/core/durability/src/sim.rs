@@ -12,6 +12,7 @@ pub enum Mutation {
     PurgeSkipsDeadline,
     PurgeFinishesEarly,
     FoldStopsAtOwnFact,
+    StateFormatUnreleasedDefault,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -22,4 +23,21 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+std::thread_local! {
+    static STATE_FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn release_state_formats(released: bool) {
+    STATE_FORMATS_RELEASED.set(released);
+    assert_eq!(
+        STATE_FORMATS_RELEASED.get(),
+        released,
+        "a seed's thread holds the state formats it released"
+    );
+}
+
+pub(crate) fn state_formats_released() -> bool {
+    STATE_FORMATS_RELEASED.get()
 }

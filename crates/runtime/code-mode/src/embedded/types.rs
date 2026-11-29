@@ -9,6 +9,7 @@ pub struct OwnedToolContext {
     pub instruction_revision: Option<u64>,
     pub model: String,
     pub session_id: String,
+    pub root_session_id: Option<String>,
     pub call_id: String,
     pub turn_id: Option<Arc<str>>,
     pub history: Arc<SharedHistory>,
@@ -37,6 +38,7 @@ impl OwnedToolContext {
             instruction_revision: None,
             model: model.into(),
             session_id: session_id.into(),
+            root_session_id: None,
             call_id: call_id.into(),
             turn_id: None,
             history: Arc::new(SharedHistory::new(history)),
@@ -63,6 +65,7 @@ impl OwnedToolContext {
             context.output_token_budget(),
         )
         .with_history(history)
+        .with_root_session_id(Some(context.root_session_id().into()))
         .with_instruction_revision(context.instruction_revision())
         .with_host_context(context.host_context().map(Arc::from))
         .with_turn_id(context.turn_id().map(Arc::from))
@@ -79,10 +82,17 @@ impl OwnedToolContext {
             self.output_token_budget,
         )
         .with_shared_history(&self.history)
+        .with_root_session_id(self.root_session_id.as_deref())
         .with_instruction_revision(self.instruction_revision)
         .with_host_context(self.host_context.as_deref())
         .with_turn_id(self.turn_id.as_deref())
         .with_tool_settings(self.tool_settings)
+    }
+
+    #[must_use]
+    pub fn with_root_session_id(mut self, root_session_id: Option<String>) -> Self {
+        self.root_session_id = root_session_id;
+        self
     }
 
     #[must_use]

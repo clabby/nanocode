@@ -1241,7 +1241,7 @@ impl Tool for BashTool {
                         .execute_call_in(
                             "Bash",
                             input,
-                            self.session.clone(),
+                            crate::claude_tools::calling_session(self.session.as_ref(), context),
                             Some(context.call_id()),
                             context.directory(),
                         )

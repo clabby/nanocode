@@ -181,6 +181,8 @@ default_table='
 1 canary_hands_mangle_runtime canary:200 --scenario hands --mutation mangle_runtime
 1 canary_hands_reply_overwrites canary:40 --scenario hands --mutation reply_overwrites
 1 canary_hands_resume_waiting_only canary:350 --scenario hands --mutation resume_waiting_only
+4 workspace_host pass --scenario workspace_host
+1 canary_workspace_host_hand_environment_ignored canary:8 --scenario workspace_host --mutation hand_environment_ignored
 8 workspace_stack pass --scenario workspace_stack
 2 workspace_stack_twice pass --scenario workspace_stack --twice
 1 canary_workspace_stack_torn_commit canary:200 --scenario workspace_stack --mutation torn_commit
@@ -504,6 +506,7 @@ default_table='
 4 formats pass --scenario formats
 1 formats_twice pass --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
+1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice

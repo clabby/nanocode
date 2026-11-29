@@ -23,6 +23,19 @@ const INDEX_STATE_FORMAT: u8 = 10;
 
 const STEER_INDEX_STATE_FORMAT: u8 = 11;
 
+const RECEIPT_FIRST_RELEASE: &str = "build-de300ce";
+
+const STEER_FIRST_RELEASE: &str = "build-a0221eb";
+
+const INDEX_FIRST_RELEASE: &str = "build-b9cf33f";
+
+const STATE_RELEASES: [(u8, Option<&str>); 4] = [
+    (RECEIPT_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
+    (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
+    (STEER_INDEX_STATE_FORMAT, None),
+];
+
 const RECEIPT_PAGE: usize = 16;
 
 const RECEIPT_LEAF: usize = 1;
@@ -714,7 +727,7 @@ pub enum FirstReceipt {
     Page(EncodedPayload),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JournalState {
     revision: u64,
     operations: BTreeMap<String, Box<OperationState>>,
@@ -800,13 +813,70 @@ struct RetainedCheckpointRef<'a, R> {
     nanocode_session: Option<&'a R>,
 }
 
+impl Default for JournalState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            operations: BTreeMap::new(),
+            archive: Arc::default(),
+            latest_checkpoint: None,
+            sealed: SealedReceipts::default(),
+            unloaded: 0,
+            resident: 0,
+            staged: Vec::new(),
+            sealing: Vec::new(),
+            inline_steers: false,
+            unindexed: false,
+            steers_indexed: false,
+            steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
+        }
+    }
+}
+
 impl JournalState {
     pub const NEWEST_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
+
+    #[must_use]
+    pub fn state_formats() -> Vec<(u8, Option<&'static str>)> {
+        let formats = STATE_RELEASES.to_vec();
+        assert_eq!(
+            formats.last().map(|(format, _)| *format),
+            Some(Self::NEWEST_FORMAT)
+        );
+        assert!(formats.is_sorted_by_key(|(format, _)| *format));
+        formats
+    }
+
+    #[must_use]
+    pub fn writable_format() -> u8 {
+        if crate::sim::mutated(crate::sim::Mutation::StateFormatUnreleasedDefault)
+            || crate::sim::state_formats_released()
+        {
+            return Self::NEWEST_FORMAT;
+        }
+        let writable = STATE_RELEASES
+            .iter()
+            .rev()
+            .find(|(_, release)| release.is_some())
+            .map(|(format, _)| *format)
+            .expect("a registered state format has a release that reads it");
+        assert!(
+            writable <= Self::NEWEST_FORMAT,
+            "the writable format is registered"
+        );
+        writable
+    }
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
         if !(RECEIPT_STATE_FORMAT..=STEER_INDEX_STATE_FORMAT).contains(&format) {
             return Err(Error::InvalidState(format!(
                 "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {STEER_INDEX_STATE_FORMAT})"
+            )));
+        }
+        let writable = Self::writable_format();
+        if format > writable {
+            return Err(Error::InvalidState(format!(
+                "state format {format} is newer than format {writable}, the newest the previous release reads"
             )));
         }
         self.inline_steers = format < STEER_STATE_FORMAT;
@@ -1194,28 +1264,33 @@ impl JournalState {
         })
     }
 
+    #[must_use]
+    pub fn format(&self) -> u8 {
+        if self.sealed.index.is_some()
+            && !self.sealed.is_empty()
+            && self.steers_indexed
+            && !self.steers_unlabeled
+        {
+            STEER_INDEX_STATE_FORMAT
+        } else if self.sealed.index.is_some() && !self.sealed.is_empty() {
+            INDEX_STATE_FORMAT
+        } else if self.seals_steers() {
+            STEER_STATE_FORMAT
+        } else if self.inlines_receipts() {
+            RECEIPT_STATE_FORMAT
+        } else if self.inlines_continuations() {
+            HEAD_STATE_FORMAT
+        } else if self.inlines_steps() {
+            INLINE_STATE_FORMAT
+        } else {
+            STATE_FORMAT
+        }
+    }
+
     pub fn checkpoint_payload<R: serde::Serialize>(&self, session: Option<&R>) -> Result<String> {
         serde_json::to_string(&RetainedCheckpointRef {
             nanocode_durable_state: DurableCheckpointRef {
-                format: if self.sealed.index.is_some()
-                    && !self.sealed.is_empty()
-                    && self.steers_indexed
-                    && !self.steers_unlabeled
-                {
-                    STEER_INDEX_STATE_FORMAT
-                } else if self.sealed.index.is_some() && !self.sealed.is_empty() {
-                    INDEX_STATE_FORMAT
-                } else if self.seals_steers() {
-                    STEER_STATE_FORMAT
-                } else if self.inlines_receipts() {
-                    RECEIPT_STATE_FORMAT
-                } else if self.inlines_continuations() {
-                    HEAD_STATE_FORMAT
-                } else if self.inlines_steps() {
-                    INLINE_STATE_FORMAT
-                } else {
-                    STATE_FORMAT
-                },
+                format: self.format(),
                 operations: WireOperations(&self.operations),
                 latest_checkpoint: self.latest_checkpoint(),
                 sealed: &self.sealed,
@@ -1347,7 +1422,7 @@ impl JournalState {
             sealing: Vec::new(),
             inline_steers: false,
             unindexed: false,
-            steers_unlabeled: false,
+            steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
         };
         for (operation_id, operation) in &state.operations {
             if matches!(

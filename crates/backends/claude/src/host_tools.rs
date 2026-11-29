@@ -531,7 +531,12 @@ impl Tool for HostBashTool {
             Ok(
                 match self
                     .0
-                    .execute_call("Bash", input, None, Some(context.call_id()))
+                    .execute_call(
+                        "Bash",
+                        input,
+                        crate::claude_tools::calling_session(None, context),
+                        Some(context.call_id()),
+                    )
                     .await
                 {
                     Ok(output) => {

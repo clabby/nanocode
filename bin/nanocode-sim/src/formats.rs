@@ -1,9 +1,12 @@
+mod durable;
 mod previous;
 
 use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync::Arc};
 
 use nanocode_digest::blake3;
-use nanocode_durability_core::StoreError;
+use nanocode_durability_core::{
+    EncodedPayload, JournalState, StoreError, Transition, sim as durability_sim,
+};
 use nanocode_sync::block_on;
 use nanocode_turnlog::{
     Encoder, Format, FormatError, Formats, LogHost, MemoryLog, Point, Record, Release, SCAN_END,
@@ -33,15 +36,23 @@ const ROW_BYTES: Range<u64> = 700..3_000;
 const EVENTS: Range<u64> = 4..24;
 const EVENT_BYTES: Range<u64> = 64..4_096;
 const SNAPSHOT_RATIO_NEVER: usize = u32::MAX as usize;
+const OPERATIONS: Range<u64> = 1..80;
+const STEER_PPM: u64 = 300_000;
+const SEAL_PPM: u64 = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatsMutation {
     None,
     WritesUnreleasedFormat,
+    StateFormatUnreleasedDefault,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 2] = [Self::None, Self::WritesUnreleasedFormat];
+    const ALL: [Self; 3] = [
+        Self::None,
+        Self::WritesUnreleasedFormat,
+        Self::StateFormatUnreleasedDefault,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
@@ -53,6 +64,7 @@ impl FormatsMutation {
         match self {
             Self::None => "none",
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
+            Self::StateFormatUnreleasedDefault => "state_format_unreleased_default",
         }
     }
 
@@ -66,8 +78,17 @@ impl FormatsMutation {
 
     const fn rule(self) -> Rule {
         match self {
-            Self::None => Rule::None,
+            Self::None | Self::StateFormatUnreleasedDefault => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
+        }
+    }
+
+    const fn durability(self) -> durability_sim::Mutation {
+        match self {
+            Self::None | Self::WritesUnreleasedFormat => durability_sim::Mutation::None,
+            Self::StateFormatUnreleasedDefault => {
+                durability_sim::Mutation::StateFormatUnreleasedDefault
+            }
         }
     }
 }
@@ -79,6 +100,8 @@ pub struct FormatsStats {
     pub written_rows: u64,
     pub stamped_rows: u64,
     pub refusals: u64,
+    pub durable_operations: u64,
+    pub durable_pages: u64,
 }
 
 impl FormatsStats {
@@ -88,6 +111,8 @@ impl FormatsStats {
         self.written_rows += other.written_rows;
         self.stamped_rows += other.stamped_rows;
         self.refusals += other.refusals;
+        self.durable_operations += other.durable_operations;
+        self.durable_pages += other.durable_pages;
     }
 }
 
@@ -462,6 +487,103 @@ async fn seeded(rng: &mut Rng, stats: &mut FormatsStats) -> Result<u64, String> 
     }))
 }
 
+fn transition(state: &mut JournalState, entry: Transition) -> Result<u64, String> {
+    let revision = state.revision() + 1;
+    state
+        .apply_transition(revision, entry)
+        .map_err(|error| format!("formats: a durable session refuses a transition: {error}"))?;
+    assert_eq!(
+        state.revision(),
+        revision,
+        "a transition advances the revision"
+    );
+    Ok(revision)
+}
+
+fn operation(rng: &mut Rng, state: &mut JournalState, number: u64) -> Result<(), String> {
+    let encoded =
+        |value: String| EncodedPayload::encode(&value).map_err(|error| format!("formats: {error}"));
+    let operation_id = format!("operation-{number}");
+    let input = encoded(format!("input {number}"))?;
+    transition(
+        state,
+        Transition::OperationAccepted {
+            operation_id: operation_id.clone(),
+            input,
+        },
+    )?;
+    if rng.chance(STEER_PPM) {
+        transition(
+            state,
+            Transition::SteerAccepted {
+                message_id: Some(format!("steer-{number}")),
+                operation_id: operation_id.clone(),
+                steer_index: 1,
+                accepted_after_model_call_index: 0,
+                input: encoded(format!("steer {number}"))?,
+                input_key: Some(format!("steer-input-{number}")),
+            },
+        )?;
+        transition(
+            state,
+            Transition::SteerWithdrawn {
+                operation_id: operation_id.clone(),
+                steer_index: 1,
+            },
+        )?;
+    }
+    transition(
+        state,
+        Transition::OperationCompleted {
+            operation_id,
+            checkpoint: encoded(format!("checkpoint {number}"))?,
+            output: encoded(format!("output {number}"))?,
+        },
+    )?;
+    if rng.chance(SEAL_PPM) {
+        state
+            .seal_receipts()
+            .map_err(|error| format!("formats: {error}"))?;
+    }
+    Ok(())
+}
+
+fn durable_state(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
+    let mut state = JournalState::default();
+    let operations = rng.range(OPERATIONS.start, OPERATIONS.end);
+    for number in 0..operations {
+        operation(rng, &mut state, number)?;
+    }
+    state
+        .seal_receipts()
+        .map_err(|error| format!("formats: {error}"))?;
+    let records = state
+        .stage_records()
+        .into_iter()
+        .map(|record| (record.key, record.value.to_string()))
+        .collect();
+    let payload = state
+        .checkpoint_payload::<serde_json::Value>(None)
+        .map_err(|error| format!("formats: {error}"))?;
+    let read = durable::read(&payload, state.revision(), &records).map_err(|error| {
+        format!(
+            "formats: the previous release refuses a durable session written by default at state format {}: {error}",
+            state.format()
+        )
+    })?;
+    if read.operations != operations || read.format != state.format() {
+        return Err(format!(
+            "formats: the previous release reads {} operations at state format {} where the session wrote {operations} at {}",
+            read.operations,
+            read.format,
+            state.format()
+        ));
+    }
+    stats.durable_operations += read.operations;
+    stats.durable_pages += read.pages;
+    Ok(())
+}
+
 struct Outcome {
     digest: u64,
     wrong: Option<String>,
@@ -480,10 +602,13 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         ..FormatsStats::default()
     };
     log_sim::mutate(mutation.rule());
+    durability_sim::mutate(mutation.durability());
     let checked = refusals()
         .and_then(|()| corpus(&tidy::workspace_root(), &mut stats))
-        .and_then(|()| block_on(seeded(&mut rng, &mut stats)));
+        .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
+        .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest));
     log_sim::mutate(Rule::None);
+    durability_sim::mutate(durability_sim::Mutation::None);
     let (digest, wrong) = match checked {
         Ok(digest) => (fnv(digest, &seed.to_le_bytes()), None),
         Err(wrong) => (0, Some(wrong)),

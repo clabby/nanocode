@@ -1,3 +1,16 @@
 1 build-db12e71 6f5baa75bf735d914480d6e3ffb9ab5d7da828a76c275cac09375b5106469654
 2 unreleased f72804397f0e1c1f3642acd9f54527b03bce8221b8181d91800f852d5ce175a5
 child_scopes unreleased dc5bead452437274c84e16feb28c5e9b2df702e866fc3c50f09e3edfe9dec08f
+durability_state 8 build-de300ce
+durability_state 9 build-a0221eb
+durability_state 10 build-b9cf33f
+durability_state 11 unreleased
+session_checkpoint nanocode-session-checkpoint/1 build-de300ce
+jsonl_archive 2 build-d5b21f1
+antigravity_state antigravity.v1 build-3274348
+default row_format 1
+default child_scopes unwritten
+default durability_state 10
+default session_checkpoint nanocode-session-checkpoint/1
+default jsonl_archive 2
+default antigravity_state antigravity.v1

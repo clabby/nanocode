@@ -156,6 +156,7 @@ impl RemoteChildren {
         let model = child.model.as_str().to_owned();
         let host_context = call.host_context.or(child.host_context.as_deref());
         let context = ToolContext::new(&model, session_id, call.call_id, &[], call.output_budget)
+            .with_root_session_id(Some(child.lineage.root_session_id.as_str()))
             .with_turn_id(call.turn_id)
             .with_instruction_revision(call.instruction_revision)
             .with_host_context(host_context);

@@ -60,6 +60,8 @@ use crate::{
 pub struct RemoteContext {
     pub model: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
     pub call_id: String,
     pub turn_id: Option<String>,
     #[serde(skip)]
@@ -103,6 +105,7 @@ impl RemoteContext {
         Self {
             model: String::new(),
             session_id,
+            root_session_id: None,
             call_id,
             turn_id,
             history: Arc::default(),
@@ -117,6 +120,7 @@ impl RemoteContext {
         Self {
             model: context.model().into(),
             session_id: context.session_id().into(),
+            root_session_id: Some(context.root_session_id().into()),
             call_id: context.call_id().into(),
             turn_id: context.turn_id().map(Into::into),
             history: crate::embedded::shared_history(context),
@@ -142,6 +146,7 @@ impl RemoteContext {
             self.output_token_budget,
         )
         .with_history(Arc::clone(&self.history))
+        .with_root_session_id(self.root_session_id.clone())
         .with_turn_id(self.turn_id.as_deref().map(Arc::from))
         .with_instruction_revision(self.instruction_revision)
         .with_host_context(self.host_context.as_deref().map(Arc::from))

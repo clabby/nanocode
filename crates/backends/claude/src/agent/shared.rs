@@ -49,6 +49,7 @@ async fn execute<T: Tool + ?Sized>(
         &[],
         usize::MAX,
     )
+    .with_root_session_id(Some(&invocation.root_session_id))
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision);
