@@ -226,50 +226,80 @@ fn payload(event: &AgentEvent) -> Option<Map<String, Value>> {
     }
 }
 
-fn merge(previous: &mut SessionEvent, next: &SessionEvent) -> bool {
-    let (Some(before), Some(after)) = (previous.delta(), next.delta()) else {
-        return false;
-    };
-    if !previous.same_source(next)
-        || before.kind != after.kind
-        || before.request_id != after.request_id
-    {
-        return false;
+struct Open {
+    fields: Map<String, Value>,
+    appended: bool,
+}
+
+impl Open {
+    fn of(event: &SessionEvent) -> Option<Self> {
+        let fields = payload(event.delta()?)?;
+        matches!(fields.get("text"), Some(Value::String(_))).then_some(Self {
+            fields,
+            appended: false,
+        })
     }
-    let (Some(mut fields), Some(appended)) = (payload(before), payload(after)) else {
-        return false;
-    };
-    if MERGED_FIELDS
-        .iter()
-        .any(|field| fields.get(*field) != appended.get(*field))
-    {
-        return false;
+
+    fn append(&mut self, previous: &SessionEvent, next: &SessionEvent) -> bool {
+        let (Some(before), Some(after)) = (previous.delta(), next.delta()) else {
+            return false;
+        };
+        if !previous.same_source(next)
+            || before.kind != after.kind
+            || before.request_id != after.request_id
+        {
+            return false;
+        }
+        let Some(appended) = payload(after) else {
+            return false;
+        };
+        if MERGED_FIELDS
+            .iter()
+            .any(|field| self.fields.get(*field) != appended.get(*field))
+        {
+            return false;
+        }
+        let (Some(Value::String(text)), Some(Value::String(more))) =
+            (self.fields.get_mut("text"), appended.get("text"))
+        else {
+            return false;
+        };
+        text.push_str(more);
+        self.appended = true;
+        true
     }
-    let (Some(Value::String(text)), Some(Value::String(more))) =
-        (fields.get_mut("text"), appended.get("text"))
-    else {
-        return false;
-    };
-    text.push_str(more);
-    let Ok(raw) = serde_json::value::to_raw_value(&fields) else {
-        return false;
-    };
-    let Some(event) = previous.delta_mut() else {
-        return false;
-    };
-    event.payload = Arc::from(raw);
-    true
+
+    fn close(self, event: &mut SessionEvent) {
+        if !self.appended {
+            return;
+        }
+        let (Ok(raw), Some(delta)) = (
+            serde_json::value::to_raw_value(&self.fields),
+            event.delta_mut(),
+        ) else {
+            return;
+        };
+        delta.payload = Arc::from(raw);
+    }
 }
 
 fn coalesce(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
     let mut merged: Vec<SessionEvent> = Vec::with_capacity(batch.len());
+    let mut open: Option<Open> = None;
     for event in batch {
-        if let Some(previous) = merged.last_mut()
-            && merge(previous, &event)
+        if let (Some(previous), Some(fields)) = (merged.last(), open.as_mut())
+            && fields.append(previous, &event)
         {
             continue;
         }
+        if let (Some(previous), Some(fields)) = (merged.last_mut(), open.take()) {
+            fields.close(previous);
+        }
+        open = Open::of(&event);
         merged.push(event);
+    }
+    if let (Some(previous), Some(fields)) = (merged.last_mut(), open) {
+        fields.close(previous);
     }
     merged
 }
