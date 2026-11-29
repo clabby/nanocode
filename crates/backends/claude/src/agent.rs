@@ -5848,14 +5848,11 @@ impl State {
         let notices_before = conversation.recovery_notices.len();
 
         self.publish_round_boundary(conversation).await;
-        let body =
-            (!matches!(self.lineage.origin, Origin::Subagent)).then(|| self.wire_cache.keep_body());
         let mut spent = Usage::default();
         let execution: AgentFuture<'_, Result<TurnResult>> =
             Box::pin(self.run_locked(conversation, &request, speed, cancel, &mut spent));
         let mut result = execution.await;
         let spent = turn_usage(&spent);
-        drop(body);
 
         let key = request.key;
         let model_call_index = match self
