@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc, LazyLock, Weak,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, LazyLock, Weak};
 
 use nanocode_sync::{Atom, Slot};
 use serde::Serialize;
@@ -125,30 +122,12 @@ struct Layouts {
     prefixes: Vec<MessageLayout>,
 }
 
-pub(crate) struct Assembled {
-    pub(crate) body: Arc<String>,
-    pub(crate) start: usize,
-    pub(crate) ends: Vec<usize>,
-}
-
 #[derive(Default)]
 pub struct WireCache {
     tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
-    body: Slot<Assembled>,
     hashed: Slot<Hashed>,
     layouts: Slot<Layouts>,
-    keepers: AtomicUsize,
-}
-
-pub struct KeptBody<'a>(&'a WireCache);
-
-impl Drop for KeptBody<'_> {
-    fn drop(&mut self) {
-        if self.0.keepers.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.body.take();
-        }
-    }
 }
 
 impl std::fmt::Debug for WireCache {
@@ -158,15 +137,6 @@ impl std::fmt::Debug for WireCache {
 }
 
 impl WireCache {
-    pub fn keep_body(&self) -> KeptBody<'_> {
-        self.keepers.fetch_add(1, Ordering::SeqCst);
-        KeptBody(self)
-    }
-
-    pub(crate) fn assembled(&self) -> Option<Assembled> {
-        self.body.take()
-    }
-
     pub fn layout<M: WireMessage>(&self, messages: &[M]) -> MessageLayout {
         let mut layouts = self.layouts.take().unwrap_or_default();
         let known = known(&layouts.ids, messages);
@@ -188,15 +158,6 @@ impl WireCache {
 
     pub(crate) fn keep_hashed(&self, hashed: Hashed) {
         self.hashed.put(hashed);
-    }
-
-    pub(crate) fn assemble(&self, assembled: Assembled) {
-        if self.keepers.load(Ordering::SeqCst) > 0 {
-            self.body.put(assembled);
-        }
-        if self.keepers.load(Ordering::SeqCst) == 0 {
-            self.body.take();
-        }
     }
 
     pub(crate) fn tools(
