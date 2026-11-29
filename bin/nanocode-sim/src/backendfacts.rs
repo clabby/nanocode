@@ -25,6 +25,7 @@ use serde_json::{
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
+mod cursor_tools;
 mod prefetch;
 mod session;
 mod stream;
@@ -60,10 +61,11 @@ pub enum BackendFactsMutation {
     AbandonedPersistKeepsRevision,
     LendBlocksOwner,
     SteerWaitsConversation,
+    CodeOnlyToolsStayStatic,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -74,6 +76,7 @@ impl BackendFactsMutation {
         Self::AbandonedPersistKeepsRevision,
         Self::LendBlocksOwner,
         Self::SteerWaitsConversation,
+        Self::CodeOnlyToolsStayStatic,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -89,6 +92,7 @@ impl BackendFactsMutation {
             Self::AbandonedPersistKeepsRevision => "abandoned_persist_keeps_revision",
             Self::LendBlocksOwner => "lend_blocks_owner",
             Self::SteerWaitsConversation => "steer_waits_conversation",
+            Self::CodeOnlyToolsStayStatic => "code_only_tools_stay_static",
         }
     }
 
@@ -863,6 +867,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::SteerWaitsConversation,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::CodeOnlyToolsStayStatic => (
+            nanocode::claude::sim::Mutation::CodeOnlyToolsStayStatic,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -887,13 +895,16 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let prefetched = prefetch::run(seed)?;
         let session = session::run(seed)?;
         let streamed = stream::run(seed)?;
-        Ok(fnv(
-            fnv(
-                fnv(fnv(digest, &owned.to_le_bytes()), &prefetched.to_le_bytes()),
-                &session.to_le_bytes(),
-            ),
-            &streamed.to_le_bytes(),
-        ))
+        let cursor_tools = cursor_tools::run(seed)?;
+        Ok([
+            owned.to_le_bytes(),
+            prefetched.to_le_bytes(),
+            session.to_le_bytes(),
+            streamed.to_le_bytes(),
+            cursor_tools.to_le_bytes(),
+        ]
+        .iter()
+        .fold(digest, |digest, bytes| fnv(digest, bytes)))
     });
     MUTATION.store(BackendFactsMutation::None as u8, Ordering::SeqCst);
     owned_mutation(BackendFactsMutation::None);

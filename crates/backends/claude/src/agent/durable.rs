@@ -472,6 +472,25 @@ impl State {
             })
             .collect();
     }
+    fn rebind_code_only_tools(&self, cursor: &mut Cursor) {
+        if !self.code_only
+            || !cursor.dynamic_tool_names.is_empty()
+            || !is_code_only_catalog(&cursor.template.tools)
+            || crate::sim::mutated(crate::sim::Mutation::CodeOnlyToolsStayStatic)
+        {
+            return;
+        }
+        for (definition, _) in self.dynamic_catalog() {
+            let admitted = cursor.template.tools.iter_mut().find_map(|tool| match tool {
+                ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
+                _ => None,
+            });
+            if let Some(admitted) = admitted {
+                cursor.dynamic_tool_names.insert(definition.name.clone());
+                *admitted = definition;
+            }
+        }
+    }
     #[cfg_attr(not(not(target_family = "wasm")), allow(clippy::missing_const_for_fn))]
     fn task_snapshot(&self) -> Result<Option<Value>> {
         #[cfg(not(target_family = "wasm"))]
@@ -620,6 +639,7 @@ impl State {
         *restored = Some(conversation);
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
+        self.rebind_code_only_tools(&mut cursor);
         Ok(cursor)
     }
 
