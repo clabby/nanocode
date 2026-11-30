@@ -85,6 +85,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 lineage.root_session_id.as_str()
             }),
     )
+    .with_origin(
+        builder
+            .lineage
+            .as_ref()
+            .map_or(Origin::Root, |lineage| lineage.origin),
+    )
     .with_native_model_id(builder.claude.model.as_str())
     .with_child_journal(builder.child_journal.clone());
     if let Some(factory) = &builder.spawn_factory {
