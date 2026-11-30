@@ -377,7 +377,7 @@ impl Inner {
             full.push('\n');
             let mut truncated = Vec::new();
             let mut short = content.clone();
-            for part in &mut short.parts {
+            for part in short.parts_mut() {
                 if let Some(text) = part.text.as_mut()
                     && text.len() > 2_000
                 {
