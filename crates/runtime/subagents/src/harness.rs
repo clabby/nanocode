@@ -132,17 +132,17 @@ struct Harness {
 #[derive(Clone, Copy)]
 enum Delivery<'a> {
     Task,
-    Messages(&'a [MessageId]),
+    Messages(&'a [AgentMessage]),
 }
 
 impl Delivery<'_> {
     fn request_id(self, session_id: &str) -> String {
         match self {
             Self::Task => format!("subagent-task:{session_id}"),
-            Self::Messages(ids) => {
-                let ids = ids
+            Self::Messages(messages) => {
+                let ids = messages
                     .iter()
-                    .map(MessageId::to_string)
+                    .map(|message| message.id.to_string())
                     .collect::<Vec<_>>()
                     .join("-");
                 format!("subagent-messages:{session_id}:{ids}")
@@ -162,6 +162,10 @@ impl Delivery<'_> {
             .map_while(|id| id.parse().ok().map(MessageId::new))
             .collect()
     }
+}
+
+fn steer_id(session_id: &str, id: MessageId) -> String {
+    format!("subagent-steer:{session_id}:{id}")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,11 +540,6 @@ impl Harness {
             .pending_turn(&self.root_session_id, self.id, &session_id)
             .await?
             .ok_or_else(|| std::io::Error::other("the hibernated turn is not pending"))?;
-        self.carry(&id, &session_id).await;
-        let agent = self
-            .agent
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", self.id)))?;
         let recovered = agent
             .decode_durable_prompt(input)
             .map_err(std::io::Error::other)?;
@@ -548,9 +547,10 @@ impl Harness {
             agent.unpark(call);
         }
         let turn = agent
-            .prompt(nanocode_agent_core::PromptRequest::new(recovered).request_id(id))
+            .prompt(nanocode_agent_core::PromptRequest::new(recovered).request_id(id.clone()))
             .await
             .map_err(std::io::Error::other)?;
+        self.carry(&id, &session_id).await;
         self.contract = Contract::Delivered;
         self.active = Some(ActiveTurn {
             control: turn.control(),
@@ -690,12 +690,8 @@ impl Harness {
 
     async fn queue_delivery(&mut self, command: DeliveryCommand, priority: MessagePriority) {
         if self.carried.contains(&command.message.id) {
-            self.admit(
-                command.message.id,
-                command.response,
-                MessageDisposition::Started,
-            )
-            .await;
+            self.admit_carried(command.message.id, command.response)
+                .await;
             return;
         }
         let queue = match priority {
@@ -728,18 +724,19 @@ impl Harness {
                 .map(AgentMessage::prompt)
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let ids = batch.iter().map(|message| message.id).collect::<Vec<_>>();
             match self
                 .start_turn(
                     prompt,
                     capacity,
                     from_peers(&batch),
-                    Delivery::Messages(&ids),
+                    Delivery::Messages(&batch),
                 )
                 .await
             {
                 Ok(Started::RecoveryOnly) => {
-                    self.rollback_delegation(delegation).await;
+                    if !self.carried.contains(&batch[0].id) {
+                        self.rollback_delegation(delegation).await;
+                    }
                     let (resumed, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(resumes);
                     if let Some(registry) = self.registry.upgrade() {
                         for message in &resumed {
@@ -881,6 +878,19 @@ impl Harness {
         }
     }
 
+    /// Acknowledges a message a started or resumed turn already carried, as started. A
+    /// delegate's assignment is applied while the turn that carries it still runs.
+    async fn admit_carried(
+        &self,
+        id: MessageId,
+        response: oneshot::Sender<std::io::Result<MessageDisposition>>,
+    ) {
+        if self.active.is_some() {
+            self.begin_delegation(id).await;
+        }
+        self.admit(id, response, MessageDisposition::Started).await;
+    }
+
     async fn carry(&mut self, request_id: &str, session_id: &str) {
         let carried = Delivery::carried(request_id, session_id);
         self.carried.extend(carried.iter().copied());
@@ -895,6 +905,7 @@ impl Harness {
             });
         }
         for id in queued {
+            self.begin_delegation(id).await;
             self.delivered(id).await;
         }
     }
@@ -929,7 +940,13 @@ impl Harness {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
-        let cancellation = active.control.cancel().await;
+        // A close gives up a cancel that is still retrying, as it gives up a pending start:
+        // the close's shutdown cancels the turn's request and ends it.
+        let closing = Arc::clone(&self.closing);
+        let cancellation = nanocode_sync::select! {
+            cancellation = active.control.cancel() => cancellation,
+            () = closing.wait() => return Ok(()),
+        };
         self.finish_active().await;
         match cancellation {
             Ok(()) | Err(NanocodeError::TurnNotCancellable) => Ok(()),

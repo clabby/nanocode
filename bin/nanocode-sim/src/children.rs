@@ -1251,6 +1251,7 @@ impl ChildHost for Host {
                 return Err(NanocodeError::TurnNotSteerable);
             }
             let alive = children.live(|live| live.workers.contains_key(&session_id));
+            let mut repeated = None;
             let steered = alive
                 && children.disk.with(|disk| {
                     let Some(child) = disk.children.get_mut(&session_id) else {
@@ -1264,9 +1265,23 @@ impl ChildHost for Host {
                     {
                         return true;
                     }
+                    for delivery in deliveries(&text, "") {
+                        if let Some(earlier) = child.deliveries.get(&delivery) {
+                            repeated = Some(format!(
+                                "remote_delivered_twice: {delivery} reached remote child {session_id} as turn {earlier} and again as a steer of turn {request_id}"
+                            ));
+                        } else {
+                            child
+                                .deliveries
+                                .insert(delivery, format!("{request_id} (steer)"));
+                        }
+                    }
                     child.received.push(text.clone());
                     true
                 });
+            if let Some(repeated) = repeated {
+                children.world.wrong(repeated);
+            }
             children.world.trace(&format!(
                 "child {session_id} steer {request_id} id {id:?} -> {steered} {}",
                 short(&text)

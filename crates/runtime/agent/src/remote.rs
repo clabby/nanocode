@@ -509,6 +509,7 @@ impl LifecycleBackend for RemoteBackend {
             return Box::pin(async { Err(NanocodeError::TurnNotCancellable) });
         };
         let children = Arc::clone(&self.children);
+        let requests = Arc::clone(&self.requests);
         let session_id = Arc::clone(&self.session_id);
         Box::pin(async move {
             let mut attempt = 0_u32;
@@ -518,6 +519,9 @@ impl LifecycleBackend for RemoteBackend {
                     .cancel(Arc::clone(&session_id), Some(request_id.clone()))
                     .await
                 {
+                    Err(NanocodeError::Backend { .. }) if requests.get(&key.0).is_none() => {
+                        return Ok(());
+                    }
                     Err(error @ NanocodeError::Backend { .. })
                         if children.contains(&session_id)
                             && !mutated(Mutation::CancelUnretried) =>
