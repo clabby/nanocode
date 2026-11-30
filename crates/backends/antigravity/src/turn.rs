@@ -668,11 +668,14 @@ impl Inner {
             if called || !turn.steers.get().is_empty() {
                 continue;
             }
+            let releases = self.config.host_reinvokes_root
+                && self.config.lineage.origin != nanocode_agent_core::Origin::Subagent;
+            let waits = |pending: &crate::nanotools::Notices| pending.busy && !releases;
             let mut pending = self.config.nano.notices(false).await;
-            if pending.notices.is_empty() && !pending.busy {
+            if pending.notices.is_empty() && !waits(&pending) {
                 return Ok(());
             }
-            while pending.notices.is_empty() && pending.busy && turn.steers.get().is_empty() {
+            while pending.notices.is_empty() && waits(&pending) && turn.steers.get().is_empty() {
                 pending = self.config.nano.notices(true).await;
             }
             self.finish_execution(state);

@@ -165,7 +165,8 @@ pub(super) fn spawn_agent_driver(
             conversation_id: Arc::clone(&spawner.lineage_id),
         }),
     )
-    .with_root_session_id(origin.lineage.root_session_id.as_str());
+    .with_root_session_id(origin.lineage.root_session_id.as_str())
+    .with_origin(origin.lineage.origin);
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }
