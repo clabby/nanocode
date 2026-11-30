@@ -45,6 +45,7 @@ pub struct Config {
     pub handle: nanocode_agent_core::AgentHandle,
     pub committed: bool,
     pub facts: Option<crate::facts::AntigravityFacts>,
+    pub host_reinvokes_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

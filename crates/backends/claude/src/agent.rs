@@ -266,6 +266,7 @@ pub(crate) type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 type ToolResultFuture = AgentFuture<'static, std::result::Result<ClaudeToolReply, String>>;
 type Handler = Arc<dyn Fn(Value, ClaudeToolInvocation) -> ToolResultFuture + Send + Sync>;
 type ToolCleanup = Arc<dyn Fn() -> BackendFuture<()> + Send + Sync>;
+type TurnHold = Arc<dyn Fn(watch::Receiver<u64>) -> BackendFuture<()> + Send + Sync>;
 type RoundNotices = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 type CodeQuiet = Arc<dyn Fn() -> bool + Send + Sync>;
 type CodeTurnCleanup = Arc<dyn Fn(ClaudeToolProgress) -> BackendFuture<()> + Send + Sync>;
@@ -386,11 +387,16 @@ pub struct ClaudeTools {
     pub(crate) nested_tools: Option<NestedToolLookup>,
     pub(crate) recovery: Option<ToolRecovery>,
     pub(crate) abandon: Option<ToolAbandon>,
-    pub(crate) shared_catalog: Option<(nanocode_tool_host::Tools, std::path::PathBuf, AgentHandle)>,
+    pub(crate) shared_catalog: Option<(
+        nanocode_tool_host::Tools,
+        std::path::PathBuf,
+        AgentHandle,
+        crate::claude_tools::InstallMode,
+    )>,
     pub(crate) shared_tool_names: HashSet<String>,
     pub(crate) shared_shutdown: Option<ToolCleanup>,
     pub(crate) agent_bound: Vec<AgentBound>,
-    pub(crate) turn_hold: Vec<ToolCleanup>,
+    pub(crate) turn_hold: Vec<TurnHold>,
     pub(crate) round_notices: Vec<RoundNotices>,
     pub(crate) working_directory: Option<Arc<Atom<std::path::PathBuf>>>,
 }
@@ -405,9 +411,9 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
         mut self,
         tools: impl IntoIterator<Item = Arc<dyn nanocode_tools::Tool>>,
     ) -> Result<Self> {
-        if let Some((catalog, workspace, handle)) = self.shared_catalog.take() {
+        if let Some((catalog, workspace, handle, mode)) = self.shared_catalog.take() {
             let catalog = catalog.add_shared_tools(tools)?;
-            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, false)?;
+            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, mode)?;
             let names = replacement
                 .tools
                 .iter()
@@ -502,10 +508,11 @@ impl ClaudeTools {
 
     pub(crate) fn turn_hold<F, Fut>(mut self, hold: F) -> Self
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
+        F: Fn(watch::Receiver<u64>) -> Fut + Send + Sync + 'static,
         Fut: crate::ToolFuture<Output = ()> + 'static,
     {
-        self.turn_hold.push(Arc::new(move || Box::pin(hold())));
+        self.turn_hold
+            .push(Arc::new(move |steered| Box::pin(hold(steered))));
         self
     }
 
@@ -3667,7 +3674,7 @@ struct State {
     code_turn_preempt: Vec<ToolCleanup>,
     code_turn_settle: Vec<ToolCleanup>,
     code_quiet: Vec<CodeQuiet>,
-    turn_hold: Vec<ToolCleanup>,
+    turn_hold: Vec<TurnHold>,
     round_notices: Vec<RoundNotices>,
     deadline: Option<crate::deadline::Reminders>,
     headless: bool,
@@ -6306,15 +6313,26 @@ impl State {
     }
 
     async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
-        let holds = self.turn_hold.iter().map(|hold| hold()).collect::<Vec<_>>();
         let key = *key;
         let waiting = || {
             self.steering
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
-        if holds.is_empty() || !waiting().await? {
+        let steered = self
+            .steering
+            .call(move |turns| turns.get(&key).map(|turn| turn.preempt.subscribe()))
+            .await?;
+        let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
             return Ok(!waiting().await?);
+        };
+        if !waiting().await? {
+            return Ok(true);
         }
+        let holds = self
+            .turn_hold
+            .iter()
+            .map(|hold| hold(steered.clone()))
+            .collect::<Vec<_>>();
         let left = self.deadline.as_ref().map(crate::deadline::Reminders::left);
         for hold in holds {
             let expired = async {
