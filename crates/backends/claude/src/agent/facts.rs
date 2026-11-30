@@ -125,7 +125,8 @@ impl State {
                 )
             })
             .await?;
-        let indexes = self.memory_budget.is_some() && crate::sim::formats_released();
+        let indexes =
+            self.memory_budget.is_some() && crate::formats::writes(crate::formats::INDEXED_FOLD);
         if indexes && !indexed {
             facts.commit(decided(ClaudeDecision::Indexed)).await?;
         }

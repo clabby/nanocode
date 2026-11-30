@@ -103,7 +103,7 @@ pub fn model_picker(
 ) -> (Picker, Choices) {
     let mut items = Vec::new();
     let mut choices = Vec::new();
-    let mut footer = vec!["type to filter · enter select · esc cancel".to_owned()];
+    let mut footer = vec!["type to filter · tab next group · enter select · esc cancel".to_owned()];
     for group in catalog(clients) {
         footer.extend(group.note);
         let models = group

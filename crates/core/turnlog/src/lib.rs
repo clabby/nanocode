@@ -48,6 +48,6 @@ pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
 pub use writer::{
-    EVENT_GAP, FIRST_ROW, Follower, LEGACY_OPEN_RETRIES, Point, Row, SNAPSHOT_RATIO, Stats,
-    TurnLog, Writing, rows,
+    APPEND_BYTES_MAX, EVENT_GAP, FIRST_ROW, Follower, LEGACY_OPEN_RETRIES, Point, Row,
+    SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows,
 };

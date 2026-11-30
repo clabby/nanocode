@@ -7,7 +7,16 @@ use crate::ui::{
     widgets::{Paragraph, Widget},
 };
 
-use crate::{overlay, theme::Theme, unicode};
+use crate::{
+    fuzzy::{self, Field},
+    overlay,
+    theme::Theme,
+    unicode,
+};
+
+type Rank = (std::cmp::Reverse<fuzzy::Tier>, usize);
+
+type RankedGroup = (Rank, Option<usize>, Vec<(Rank, usize)>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ItemKind {
@@ -193,29 +202,26 @@ impl Picker {
     }
 
     fn refilter(&mut self) {
-        let query = self.query.to_lowercase();
-        let matches = |item: &PickerItem| {
-            query.is_empty()
-                || item.label.to_lowercase().contains(&query)
-                || item.detail.to_lowercase().contains(&query)
-        };
-        let mut visible = Vec::new();
-        let mut header = None;
-        let mut grouped = false;
+        let mut groups = vec![(None, Vec::new())];
         for (index, item) in self.items.iter().enumerate() {
             match item.kind {
-                ItemKind::Header => {
-                    header = Some(index);
-                    grouped = !query.is_empty() && item.label.to_lowercase().contains(&query);
-                }
-                ItemKind::Choice if grouped || matches(item) => {
-                    if let Some(header) = header.take() {
-                        visible.push(header);
-                    }
-                    visible.push(index);
-                }
-                ItemKind::Choice => {}
+                ItemKind::Header => groups.push((Some(index), Vec::new())),
+                ItemKind::Choice => groups
+                    .last_mut()
+                    .expect("groups start with one for choices before any header")
+                    .1
+                    .push(index),
             }
+        }
+        let mut ranked = groups
+            .into_iter()
+            .filter_map(|(header, choices)| self.ranked_group(header, choices))
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(best, _, _)| *best);
+        let mut visible = Vec::new();
+        for (_, header, choices) in ranked {
+            visible.extend(header);
+            visible.extend(choices.into_iter().map(|(_, index)| index));
         }
         self.visible = visible;
         self.selected = self
@@ -223,6 +229,57 @@ impl Picker {
             .iter()
             .position(|index| self.items[*index].kind == ItemKind::Choice);
         self.offset = 0;
+    }
+
+    fn ranked_group(&self, header: Option<usize>, choices: Vec<usize>) -> Option<RankedGroup> {
+        let query = self.query.as_str();
+        let grouped = header
+            .filter(|_| !query.trim().is_empty())
+            .and_then(|header| fuzzy::find(query, &[Field::Text(&self.items[header].label)]));
+        let mut matched = choices
+            .into_iter()
+            .filter_map(|index| {
+                let item = &self.items[index];
+                grouped
+                    .or_else(|| {
+                        fuzzy::find(
+                            query,
+                            &[Field::Name(&item.label), Field::Text(&item.detail)],
+                        )
+                    })
+                    .map(|found| (found.rank(), index))
+            })
+            .collect::<Vec<_>>();
+        matched.sort_by_key(|(rank, _)| *rank);
+        let best = matched.first()?.0;
+        Some((best, header, matched))
+    }
+
+    fn switch_group(&mut self, forward: bool) -> PickerAction {
+        let starts = (0..self.visible.len())
+            .filter(|position| {
+                self.items[self.visible[*position]].kind == ItemKind::Choice
+                    && (*position == 0
+                        || self.items[self.visible[*position - 1]].kind == ItemKind::Header)
+            })
+            .collect::<Vec<_>>();
+        if starts.len() < 2 {
+            return self.step(forward, 1);
+        }
+        let Some(selected) = self.selected else {
+            return PickerAction::Ignored;
+        };
+        let current = starts
+            .iter()
+            .rposition(|start| *start <= selected)
+            .expect("the first group starts at or before every choice");
+        let next = if forward {
+            (current + 1) % starts.len()
+        } else {
+            (current + starts.len() - 1) % starts.len()
+        };
+        self.selected = Some(starts[next]);
+        PickerAction::Changed
     }
 
     fn step(&mut self, forward: bool, count: usize) -> PickerAction {
@@ -259,9 +316,11 @@ impl Picker {
                 .selected()
                 .map_or(PickerAction::Ignored, PickerAction::Selected),
             KeyCode::Up => self.step(false, 1),
-            KeyCode::Down | KeyCode::Tab => self.step(true, 1),
-            KeyCode::Char('p') if control => self.step(false, 1),
-            KeyCode::Char('n') if control => self.step(true, 1),
+            KeyCode::Down => self.step(true, 1),
+            KeyCode::Tab => self.switch_group(true),
+            KeyCode::BackTab => self.switch_group(false),
+            KeyCode::Char('p' | 'k') if control => self.step(false, 1),
+            KeyCode::Char('n' | 'j') if control => self.step(true, 1),
             KeyCode::Char('k') if !self.filterable => self.step(false, 1),
             KeyCode::Char('j') if !self.filterable => self.step(true, 1),
             KeyCode::PageUp => self.step(false, 10),

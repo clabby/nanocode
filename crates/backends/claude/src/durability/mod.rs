@@ -1521,7 +1521,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             let lazy = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRehydratesConversation)
             {
                 format::Lazy::Whole
-            } else if crate::sim::formats_released() {
+            } else if crate::formats::writes(crate::formats::CODE_CALL_PAGES) {
                 format::Lazy::History
             } else {
                 format::Lazy::Compacted

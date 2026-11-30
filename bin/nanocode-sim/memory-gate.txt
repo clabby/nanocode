@@ -28,7 +28,7 @@ codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/replay peak_bytes=22661256 margin_bytes=6518
 claude/paged budget=67108864 peak_bytes=6780677 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
-claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=25165824 margin_bytes=0
+claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=19089672 margin_bytes=6518
 claude/warm=report turns=512 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
 claude/warm=report turns=512 rounds=2 profile=agent compact=32 reopen_bytes=33554432
 claude/log=report turns=20 row_bytes=65536

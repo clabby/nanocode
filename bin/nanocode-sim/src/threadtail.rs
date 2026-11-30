@@ -8,7 +8,7 @@ use nanocode::{
 use nanocode_durability_core::{
     EncodedPayload, OwnerId, OwnerToken, StateStore, StoreError, StoreRecord, StoredState,
 };
-use nanocode_turnlog::{LogHost, MemoryLog, Record, Row, rows};
+use nanocode_turnlog::{LogHost, MemoryLog, Record, Row, SCAN_END, rows};
 use serde_json::{Map, Value, json};
 
 use crate::rng::Rng;
@@ -33,6 +33,7 @@ const RUNS_READ_STRIDE: usize = 61;
 const RUNS_TAIL_ROWS: usize = 1_024;
 const RUNS_ROWS: Range<u64> = 2..9;
 const RUNS_ROWS_PPM: u64 = 500_000;
+const ROWS_BOUND: Range<u64> = 2..9;
 const BEYOND_RETAINED: Range<u64> = 1..17;
 
 #[derive(Clone, Copy)]
@@ -95,13 +96,14 @@ fn records(shape: Shape, at: usize) -> Vec<StoreRecord> {
     ]
 }
 
-fn policy(bound: Option<usize>) -> Policy {
+fn policy(bound: Option<(usize, Option<usize>)>) -> Policy {
     Policy {
         restarts: u64::MAX,
         retain_finished: Some(RETAIN_FINISHED),
         retired_max: Some(RETIRED_MAX),
         snapshot_ratio: SNAPSHOT_RATIO,
-        max_tail_bytes: bound,
+        max_tail_bytes: bound.map(|(bytes, _)| bytes),
+        max_tail_rows: bound.and_then(|(_, rows)| rows),
         ..Policy::default()
     }
 }
@@ -180,13 +182,7 @@ async fn churned(
             });
         }
         store
-            .replace(
-                STATE,
-                &opened.owner,
-                key as u64,
-                &payload,
-                &written,
-            )
+            .replace(STATE, &opened.owner, key as u64, &payload, &written)
             .await
             .map_err(|error| format!("turn {at} replaces: {error}"))?;
     }
@@ -273,11 +269,21 @@ async fn resumed(host: &Arc<MemoryLog>, policy: Policy) -> Result<Resumed, Store
     Ok((state, reached, turns))
 }
 
-fn bounded(world: &World, host: &Arc<MemoryLog>, bound: usize, at: usize) -> bool {
+fn bounded(world: &World, host: &Arc<MemoryLog>, bound: (usize, Option<usize>), at: usize) -> bool {
+    let (bound, rows_bound) = bound;
     let Some(read) = driven(world, "a tail read", tail(host)) else {
         return false;
     };
     match read {
+        Ok(Tail { rows, .. }) if rows_bound.is_some_and(|bound| rows >= bound) => {
+            flag(
+                &world.wrong,
+                format!(
+                    "tail: after turn {at} a reopen replays {rows} tail rows, at or past the bound {rows_bound:?}"
+                ),
+            );
+            false
+        }
         Ok(Tail {
             rows,
             plain,
@@ -302,7 +308,7 @@ fn bounded(world: &World, host: &Arc<MemoryLog>, bound: usize, at: usize) -> boo
 fn agree(
     world: &World,
     sides: (&Arc<MemoryLog>, &Arc<MemoryLog>),
-    bound: usize,
+    bound: (usize, Option<usize>),
     at: usize,
 ) -> bool {
     let left = driven(
@@ -356,10 +362,13 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     let turns = bound_turns * rng.range(TURNS_PER_BOUND.start, TURNS_PER_BOUND.end);
     let turn_plain = 2 * shape.body + shape.message;
     let bound = usize::try_from(bound_turns).expect("a turn count fits") * turn_plain;
+    let rows_bound =
+        usize::try_from(rng.range(ROWS_BOUND.start, ROWS_BOUND.end)).expect("a row count fits");
+    let limits = (bound, Some(rows_bound));
     let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
     let (left, right) = (Arc::new(MemoryLog::new()), Arc::new(MemoryLog::new()));
     let (Some(mut bounded_log), Some(mut unbounded_log)) = (
-        opened(world, &left, policy(Some(bound))),
+        opened(world, &left, policy(Some(limits))),
         opened(world, &right, policy(None)),
     ) else {
         return;
@@ -368,7 +377,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     for at in 0..turns {
         if at % reopen == 0 {
             let (Some(reopened), Some(other)) = (
-                opened(world, &left, policy(Some(bound))),
+                opened(world, &left, policy(Some(limits))),
                 opened(world, &right, policy(None)),
             ) else {
                 return;
@@ -390,16 +399,23 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
                 None => return,
             }
         }
-        if !bounded(world, &left, bound, at) || !agree(world, (&left, &right), bound, at) {
+        if !bounded(world, &left, limits, at) || !agree(world, (&left, &right), limits, at) {
             return;
         }
     }
     let plain_total = turns * turn_plain as u64;
-    if snapshots > 2 * plain_total / bound as u64 + SNAPSHOTS_SLACK {
+    let Some(Ok(rows_total)) = driven(world, "a row count", left.scan(SCOPE, 0, SCAN_END)) else {
+        flag(&world.wrong, "tail: the bounded log scans".to_owned());
+        return;
+    };
+    let rows_total = rows_total.len() as u64;
+    if snapshots
+        > 2 * plain_total / bound as u64 + 2 * rows_total / rows_bound as u64 + SNAPSHOTS_SLACK
+    {
         flag(
             &world.wrong,
             format!(
-                "tail: the bound {bound} takes {snapshots} snapshots in {turns} turns of {turn_plain} plain bytes"
+                "tail: the bounds {bound} bytes and {rows_bound} rows take {snapshots} snapshots in {turns} turns of {turn_plain} plain bytes and {rows_total} rows"
             ),
         );
     }
@@ -408,6 +424,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
 struct Defaults {
     retain: usize,
     tail: usize,
+    rows: Option<usize>,
     row: usize,
 }
 
@@ -453,11 +470,15 @@ fn capped(world: &World, host: &Arc<MemoryLog>, defaults: &Defaults, at: usize) 
         );
         return false;
     }
-    bounded(world, host, defaults.tail, at)
+    bounded(world, host, (defaults.tail, defaults.rows), at)
 }
 
 fn same(world: &World, sides: (&Arc<MemoryLog>, &Arc<MemoryLog>), at: usize) -> bool {
-    let left = driven(world, "a default resume", resumed(sides.0, Policy::default()));
+    let left = driven(
+        world,
+        "a default resume",
+        resumed(sides.0, Policy::default()),
+    );
     let right = driven(
         world,
         "an unbounded resume",
@@ -493,6 +514,7 @@ pub(crate) fn defaults(rng: &mut Rng, world: &World) {
     let defaults = Defaults {
         retain: Policy::RETAIN_FINISHED,
         tail: Policy::MAX_TAIL_BYTES,
+        rows: Policy::default().max_tail_rows,
         row: Policy::MAX_ROW_BYTES,
     };
     let shape = Shape {
@@ -570,6 +592,8 @@ fn runs_policy(rows: Option<usize>) -> Policy {
         retired_max: Some(RETIRED_MAX),
         snapshot_ratio: SNAPSHOT_RATIO,
         snapshot_rows: rows,
+        max_tail_rows: Some(Policy::MAX_TAIL_ROWS),
+        snapshot_cost_ratio: Some(Policy::SNAPSHOT_COST_RATIO),
         ..Policy::unbounded()
     }
 }
@@ -593,7 +617,10 @@ fn runs_resumed(
     let (state, reached, _) = match read {
         Ok(read) => read,
         Err(error) => {
-            flag(&world.wrong, format!("runs: after write {last} a resume fails: {error}"));
+            flag(
+                &world.wrong,
+                format!("runs: after write {last} a resume fails: {error}"),
+            );
             return false;
         }
     };
@@ -612,7 +639,9 @@ fn runs_resumed(
     if let Some((key, _)) = missing {
         flag(
             &world.wrong,
-            format!("runs: after write {last} a resume finds no record {key} that the state reaches"),
+            format!(
+                "runs: after write {last} a resume finds no record {key} that the state reaches"
+            ),
         );
         return false;
     }
@@ -638,7 +667,8 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
     let policy = runs_policy(rows);
     let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
     let host = Arc::new(MemoryLog::new());
-    let opened = |world: &World| match on(world, "an index-run open", open(&host, policy.clone()))? {
+    let opened = |world: &World| match on(world, "an index-run open", open(&host, policy.clone()))?
+    {
         Ok(opened) => Some(opened),
         Err(error) => {
             flag(&world.wrong, format!("runs: the log opens: {error}"));
@@ -649,9 +679,16 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
         return;
     };
     let (mut fresh, mut written) = (0_u64, 0_u64);
+    let (mut paid, mut appended, mut paid_max) = (0_u64, 0_u64, 0_u64);
     let counted = |world: &World, log: &Opened| {
-        on(world, "stats", log.log.stats())
-            .map_or((0, 0), |stats| (stats.run_fresh, stats.run_entries))
+        on(world, "stats", log.log.stats()).map_or((0, 0, 0, 0), |stats| {
+            (
+                stats.run_fresh,
+                stats.run_entries,
+                stats.snapshot_bytes - stats.run_bytes,
+                stats.row_bytes,
+            )
+        })
     };
     for at in 0..turns {
         let step = u64::try_from(at).expect("a turn fits");
@@ -665,7 +702,11 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
             log = reopened;
         }
         let before = counted(world, &log);
-        match on(world, "an index-run turn", churned(&mut log, shape, at, true, replaces)) {
+        match on(
+            world,
+            "an index-run turn",
+            churned(&mut log, shape, at, true, replaces),
+        ) {
             Some(Ok(_)) => {}
             Some(Err(error)) => {
                 flag(&world.wrong, format!("runs: the log: {error}"));
@@ -676,6 +717,9 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
         let after = counted(world, &log);
         fresh += after.0 - before.0;
         written += after.1 - before.1;
+        paid += after.2 - before.2;
+        paid_max = paid_max.max(after.2 - before.2);
+        appended += after.3 - before.3;
         let Some(Ok(Tail { rows, .. })) = driven(world, "a tail read", tail(&host)) else {
             flag(&world.wrong, "runs: the log's tail reads".to_owned());
             return;
@@ -692,7 +736,8 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
         let Some((runs, entries)) = on(
             world,
             "the run count",
-            log.log.read(|fold| (fold.index_runs(), fold.index_run_entries())),
+            log.log
+                .read(|fold| (fold.index_runs(), fold.index_run_entries())),
         ) else {
             return;
         };
@@ -709,6 +754,16 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
     }
     drop(log);
     if !runs_resumed(world, &host, &policy, (turns - 1, turns * replaces - 1)) {
+        return;
+    }
+    let ratio = Policy::SNAPSHOT_COST_RATIO as u64;
+    if rows.is_none() && paid > appended / ratio + paid_max {
+        flag(
+            &world.wrong,
+            format!(
+                "runs: {turns} turns append {appended} bytes and snapshots write {paid} bytes besides index runs, more than 1/{ratio} of the appended bytes plus the largest turn's {paid_max}"
+            ),
+        );
         return;
     }
     let levels = 1 + u64::from(fresh.max(1).ilog2());

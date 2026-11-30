@@ -46,6 +46,7 @@ const STRAY_PPM: u64 = 50_000;
 const ABANDON_PPM: u64 = 50_000;
 const HOST_KEYS: u64 = 3;
 const REFS_RELEASED_PPM: u64 = 500_000;
+const AHEAD_PPM: u64 = 500_000;
 const REFERRED_PPM: u64 = 500_000;
 const REFUSED_SCOPE: &str = "one_log_facts:refused";
 
@@ -1143,6 +1144,9 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     let mut rng = Rng::derive(seed, "one_log_facts");
     let refers = rng.chance(REFS_RELEASED_PPM);
     nanocode_turnlog::sim::release_model_out_refs(refers);
+    let ahead = Rng::derive(seed, "one_log_facts-ahead").chance(AHEAD_PPM);
+    nanocode_turnlog::sim::release_written_ahead(ahead);
+    let _ = nanocode_turnlog::sim::appended_max();
     let rows = usize::try_from(rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
         .expect("a snapshot row count fits in usize");
     let mut world = World {
@@ -1201,6 +1205,14 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
             "a snapshot keeps {past} bytes for its archive past its own events, facts, blob bodies, one record and the compression window"
         ));
     }
+    let appended = nanocode_turnlog::sim::appended_max();
+    if wrong.is_none() && ahead && appended > nanocode_turnlog::APPEND_BYTES_MAX as u64 {
+        wrong = Some(format!(
+            "a host append wrote {appended} bytes, past the {} one append may hold",
+            nanocode_turnlog::APPEND_BYTES_MAX
+        ));
+    }
+    nanocode_turnlog::sim::release_written_ahead(false);
     nanocode_turnlog::sim::release_model_out_refs(false);
     facts_sim::mutate(facts_sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);

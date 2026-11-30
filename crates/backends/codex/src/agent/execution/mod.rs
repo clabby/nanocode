@@ -584,10 +584,12 @@ impl Execution {
         operation_id: &str,
         input: &T,
     ) -> Result<AdmittedExecution> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            if crate::sim::mutated(crate::sim::Mutation::IdentifiedRefused) {
+                return Err(NanocodeError::ExecutionPolicyNotConfigured);
+            }
+            return Ok(AdmittedExecution::Execute);
+        };
         let input = encode(input)?;
         Ok(map_admission(
             policy.admit(operation_id.to_owned(), input).await?,
@@ -638,10 +640,9 @@ impl Execution {
         candidate_operation_id: String,
         input: &T,
     ) -> Result<(String, AdmittedExecution)> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            return Ok((candidate_operation_id, AdmittedExecution::Execute));
+        };
         let (operation_id, admission) = policy
             .admit_automatic(candidate_operation_id, encode(input)?)
             .await?;
@@ -666,10 +667,9 @@ impl Execution {
         operation_id: &str,
         input: &T,
     ) -> Result<()> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
         cancel_with_reclaim(policy, operation_id.to_owned(), Some(encode(input)?), None).await
     }
 

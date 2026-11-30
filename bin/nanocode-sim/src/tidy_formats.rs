@@ -181,6 +181,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
     for (format, release) in Tail::releases() {
         text.push_str(&format!("{ROW_TAIL} {format} {}\n", state(release)));
     }
+    for (format, release) in nanocode::claude::formats::releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode::claude::formats::FAMILY,
+            state(release)
+        ));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(
@@ -211,6 +218,11 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     text.push_str(&format!(
         "{DEFAULT} {ROW_TAIL} {}\n",
         Tail::writable().format()
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode::claude::formats::FAMILY,
+        nanocode::claude::formats::writable()
     ));
     for format in &DECLARED {
         text.push_str(&format!(

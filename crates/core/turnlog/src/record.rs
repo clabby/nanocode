@@ -73,6 +73,12 @@ pub enum Record {
         key: String,
         wake: Wake,
     },
+    Body {
+        bytes: u64,
+        key: String,
+        row: u64,
+        rows: u64,
+    },
     Call {
         call_id: String,
         effect: EffectClass,

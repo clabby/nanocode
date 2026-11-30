@@ -32,8 +32,8 @@ use crate::{
         WINDOW,
     },
     fold::{
-        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
-        Section, legacy_name,
+        Body, CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
+        Section, body_value, legacy_name,
     },
     formats::{self, Formats, Stamp},
     stamps::{self, Landed, Stamps},
@@ -43,6 +43,7 @@ pub const EVENT_GAP: u64 = 1 << 14;
 pub const SNAPSHOT_RATIO: usize = 2;
 pub const FIRST_ROW: u64 = 1;
 pub const LEGACY_OPEN_RETRIES: u32 = 8;
+pub const APPEND_BYTES_MAX: usize = 8 << 20;
 const CLAIM: &str = "writer";
 const SETTLE_ROUNDS: usize = 2;
 
@@ -81,6 +82,7 @@ pub struct Stats {
     pub row_bytes: u64,
     pub run_entries: u64,
     pub run_fresh: u64,
+    pub run_bytes: u64,
     pub section_loads: u64,
     pub sections: u64,
     pub snapshot_bytes: u64,
@@ -565,7 +567,6 @@ fn index_runs(
     fold: &Fold,
     sections: &Sections,
     index: &mut Index,
-    level: i32,
     limit: Option<usize>,
 ) -> Result<(), StoreError> {
     if !fold.runs_writing() {
@@ -616,10 +617,15 @@ fn index_runs(
                 "index run {merging} merges before its pages are loaded"
             )));
         }
-        content.extend(held.iter().map(|(owner, indexed)| (owner.clone(), indexed.clone())));
+        content.extend(
+            held.iter()
+                .map(|(owner, indexed)| (owner.clone(), indexed.clone())),
+        );
         for page in run.pages.values().chain(run.chunks.values()) {
             let section = page.section();
-            index.superseded.push(section.row..section.row + section.rows);
+            index
+                .superseded
+                .push(section.row..section.row + section.rows);
         }
     }
     content.extend(fresh);
@@ -664,6 +670,7 @@ fn index_runs(
         (owner.clone(), record)
     });
     let before = index.bytes;
+    let level = codec::FAST_LEVEL;
     let pages = packed_pages(spare, index, records.collect::<Vec<_>>(), level, limit)?;
     let listing = pages
         .iter()
@@ -721,7 +728,7 @@ fn index(
         superseded: plan.superseded,
     };
     let mut lines = Vec::new();
-    index_runs(spare, fold, sections, &mut index, level, limit)?;
+    index_runs(spare, fold, sections, &mut index, limit)?;
     for (first, records) in plan.pages {
         let mut fence = Some(first);
         let mut open: Option<(String, codec::Packer)> = None;
@@ -847,8 +854,10 @@ fn index(
                         )?;
                     }
                     if packer.plain() > 0 {
-                        packer.write(b"
-")?;
+                        packer.write(
+                            b"
+",
+                        )?;
                     }
                     packer.write(&lines)?;
                 }
@@ -1106,6 +1115,11 @@ impl Chains {
     fn idled(&mut self) {
         self.held.clear();
         self.plains.clear();
+        if self.plains.budget.is_bounded()
+            && !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld)
+        {
+            self.reads = Reads::default();
+        }
     }
 
     fn kept(&self) -> (usize, usize) {
@@ -1129,6 +1143,8 @@ impl Chains {
 
 const SECTIONS_PER_CALL: usize = 64;
 const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
+const PLAINS_IN_BUDGET: u64 = 4;
+const READS_IN_BUDGET: u64 = 2;
 
 #[derive(Default)]
 struct Plains {
@@ -1170,10 +1186,20 @@ impl Plains {
         self.counted.store(self.bytes as u64, Ordering::Release);
     }
 
+    fn bytes_max(&self) -> usize {
+        match self.budget.bytes_max() {
+            Some(bytes_max) if !crate::sim::mutated(crate::sim::Mutation::PlainsUnshared) => {
+                usize::try_from(bytes_max / PLAINS_IN_BUDGET).expect("a budget share fits usize")
+            }
+            Some(bytes_max) => usize::try_from(bytes_max).expect("a budget fits usize"),
+            None => PLAIN_BYTES_MAX,
+        }
+    }
+
     fn keep(&mut self, seq: u64, keyframe: u64, plain: &str) {
-        let capped = !self.budget.is_bounded();
+        let bytes_max = self.bytes_max();
         if crate::sim::mutated(crate::sim::Mutation::PlainsUnkept)
-            || (capped && plain.len() > PLAIN_BYTES_MAX)
+            || plain.len() > bytes_max
             || self.rows.contains_key(&seq)
         {
             return;
@@ -1182,7 +1208,7 @@ impl Plains {
             self.clear();
             return;
         }
-        while capped && self.bytes + plain.len() > PLAIN_BYTES_MAX && self.drop_oldest() {}
+        while self.bytes + plain.len() > bytes_max && self.drop_oldest() {}
         if !self.reserve(plain.len()) {
             return;
         }
@@ -1191,8 +1217,8 @@ impl Plains {
         self.rows.insert(seq, (keyframe, plain.to_owned()));
         self.count();
         assert!(
-            !capped || self.bytes <= PLAIN_BYTES_MAX,
-            "kept plain rows stay under their cap without a budget"
+            self.bytes <= bytes_max,
+            "kept plain rows stay under their share of the budget"
         );
         assert!(
             self.held.as_ref().map_or(0, Reservation::bytes) == self.bytes as u64,
@@ -1745,6 +1771,7 @@ struct Landing {
     keep_fact: u64,
     written_len: usize,
     snapshot: Option<Partitioned>,
+    ahead_rows: u64,
 }
 
 struct Sealing {
@@ -1755,6 +1782,7 @@ struct Sealing {
     keep_fact: u64,
     written_len: usize,
     sectioned_rows: u64,
+    ahead_rows: u64,
 }
 
 impl Attempt {
@@ -1799,7 +1827,8 @@ async fn read_back(
         let range = attempt.rows();
         let start = found.partition_point(|(seq, _)| *seq < range.start);
         let end = found.partition_point(|(seq, _)| *seq < range.end);
-        let within = &found[start..end];
+        let unsectioned = without_sections(&found[start..end]);
+        let within = unsectioned.as_slice();
         let landed = match &attempt.sent {
             Unsettled::Appended(rows) => stamps.landed(within, rows, unknown)?,
             Unsettled::Extended {
@@ -1832,6 +1861,19 @@ async fn read_back(
     } else {
         Settled::Other
     })
+}
+
+fn without_sections(rows: &[(u64, String)]) -> Vec<(u64, String)> {
+    let mut section = false;
+    rows.iter()
+        .filter(|(_, body)| {
+            if !body.starts_with(PART) {
+                section = body.starts_with(SECTION);
+            }
+            !section
+        })
+        .cloned()
+        .collect()
 }
 
 fn unsettled(scope: &str, seq: u64) -> StoreError {
@@ -1951,7 +1993,15 @@ async fn load(
         interior_pages(host, scope, fold, stats, chains, interiors).await?;
         let pages = fold.key_pages(owner.trim_end_matches('\n'));
         index_pages(host, scope, fold, stats, chains, pages).await?;
-        state_runs(host, scope, fold, stats, chains, owner.trim_end_matches('\n')).await?;
+        state_runs(
+            host,
+            scope,
+            fold,
+            stats,
+            chains,
+            owner.trim_end_matches('\n'),
+        )
+        .await?;
     }
     let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
         return Ok(());
@@ -2150,7 +2200,7 @@ async fn blob_runs(
 ) -> Result<BTreeMap<Digest, Paged>, StoreError> {
     let mut found = BTreeMap::new();
     for digest in digests {
-        if fold.blob_resident(digest) {
+        if fold.blob_resident(digest) || fold.blob_body(digest).is_some() {
             continue;
         }
         let mut warmed = Vec::new();
@@ -2314,6 +2364,7 @@ async fn planned(
     }
     blobs.sort_by_key(|pinned| pinned.segment.row);
     let mut kept = fold.pinned_rows();
+    kept.extend(fold.body_ranges());
     kept.extend(blobs.iter().map(|pinned| pinned.segment.row..pinned.end));
     kept.extend(previous);
     kept.sort_by_key(|range| range.start);
@@ -2678,10 +2729,88 @@ fn segment_rows(stored: Vec<(u64, String)>, recorded: Option<u64>) -> Vec<(u64, 
     unsectioned(stored)
 }
 
+fn segment_apart(
+    stored: Vec<(u64, String)>,
+    recorded: Option<u64>,
+) -> (Vec<(u64, String)>, BTreeMap<u64, String>) {
+    let past = stored
+        .iter()
+        .filter(|(seq, _)| recorded.is_some_and(|end| *seq >= end))
+        .count();
+    crate::sim::segment_rows_past_end(past as u64);
+    apart(stored)
+}
+
+fn apart(stored: Vec<(u64, String)>) -> (Vec<(u64, String)>, BTreeMap<u64, String>) {
+    let mut section = false;
+    let mut kept = Vec::with_capacity(stored.len());
+    let mut apart = BTreeMap::new();
+    let mut linked = false;
+    for (seq, body) in stored {
+        if !body.starts_with(PART) {
+            section = body.starts_with(SECTION);
+            linked = body.starts_with(LINKED);
+        }
+        if section {
+            apart.insert(seq, body);
+        } else if !linked {
+            kept.push((seq, body));
+        }
+    }
+    (kept, apart)
+}
+
+async fn bodies(
+    host: &dyn LogHost,
+    scope: &str,
+    (pointed, mut ahead): (BTreeMap<Digest, Body>, BTreeMap<u64, String>),
+    found: &mut BTreeMap<Digest, Box<RawValue>>,
+) -> Result<(), StoreError> {
+    let held = |ahead: &BTreeMap<u64, String>, body: &Body| {
+        ahead.range(body.range()).count() as u64 == body.rows
+    };
+    let mut ranges = pointed
+        .values()
+        .filter(|body| !held(&ahead, body))
+        .map(|body| body.range())
+        .collect::<Vec<_>>();
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup();
+    if !ranges.is_empty() {
+        let answered = host.scan_ranges(scope, &ranges).await?;
+        if answered.len() != ranges.len() {
+            return Err(StoreError::Backend(format!(
+                "turn log host answered {} of {} blob row ranges of {scope}",
+                answered.len(),
+                ranges.len()
+            )));
+        }
+        for (range, rows) in ranges.iter().zip(answered) {
+            for (seq, body) in rows {
+                if !range.contains(&seq) {
+                    return Err(StoreError::Backend(format!(
+                        "turn log host answered row {seq} of {scope} for rows {}..{}",
+                        range.start, range.end
+                    )));
+                }
+                ahead.insert(seq, body);
+            }
+        }
+    }
+    for (digest, body) in pointed {
+        let rows = body
+            .range()
+            .filter_map(|seq| ahead.remove(&seq).map(|row| (seq, row)))
+            .collect::<Vec<_>>();
+        found.insert(digest, body_value(&digest, body, rows)?);
+    }
+    Ok(())
+}
+
 fn sealed(record: &Record, blobs: &BTreeSet<String>) -> bool {
     match record {
         Record::Event { .. } | Record::Fact { .. } => true,
-        Record::Stored { key, .. } => blobs.contains(key),
+        Record::Stored { key, .. } | Record::Body { key, .. } => blobs.contains(key),
         _ => false,
     }
 }
@@ -2774,6 +2903,127 @@ struct TailRow {
     seq: u64,
 }
 
+struct AheadBlob {
+    bytes: u64,
+    key: String,
+    rows: Vec<String>,
+}
+
+struct Ahead {
+    blobs: Vec<AheadBlob>,
+}
+
+fn ahead_limit(limit: Option<usize>) -> Option<usize> {
+    if !Formats::writes(Layout::WrittenAhead)
+        || crate::sim::mutated(crate::sim::Mutation::AheadInline)
+    {
+        return limit;
+    }
+    Some(limit.map_or(APPEND_BYTES_MAX, |limit| limit.min(APPEND_BYTES_MAX)))
+}
+
+impl Ahead {
+    fn of(
+        buffer: &[Record],
+        spare: &mut codec::Spare,
+        limit: Option<usize>,
+    ) -> Result<Option<Self>, StoreError> {
+        if ahead_limit(None).is_none() {
+            return Ok(None);
+        }
+        let limit = ahead_limit(limit);
+        let mut blobs: Vec<AheadBlob> = Vec::new();
+        for record in buffer {
+            let Record::Stored { key, value } = record else {
+                continue;
+            };
+            if Digest::of(value.as_bytes()).key().as_str() != key
+                || blobs.iter().any(|blob| blob.key == *key)
+            {
+                continue;
+            }
+            let plain = crate::record::encode_all(std::iter::once(record))?;
+            let body = codec::pack(spare, SECTION, &plain, &[])?;
+            drop(plain);
+            let rows = stored(0, body, limit)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
+            assert!(!rows.is_empty(), "a blob body packs into rows");
+            blobs.push(AheadBlob {
+                bytes: value.len() as u64,
+                key: key.clone(),
+                rows,
+            });
+        }
+        Ok((!blobs.is_empty()).then_some(Self { blobs }))
+    }
+
+    fn rows(&self) -> u64 {
+        self.blobs.iter().map(|blob| blob.rows.len() as u64).sum()
+    }
+
+    fn pointers(&self, base: u64) -> BTreeMap<String, Body> {
+        let mut row = base;
+        let mut pointers = BTreeMap::new();
+        for blob in &self.blobs {
+            let rows = blob.rows.len() as u64;
+            pointers.insert(
+                blob.key.clone(),
+                Body {
+                    bytes: blob.bytes,
+                    row,
+                    rows,
+                },
+            );
+            row += rows;
+        }
+        assert_eq!(row - base, self.rows(), "pointers cover every row");
+        pointers
+    }
+
+    fn written(self, base: u64) -> Vec<(u64, String)> {
+        let total = self.rows();
+        let written = self
+            .blobs
+            .into_iter()
+            .flat_map(|blob| blob.rows)
+            .zip(base..)
+            .map(|(body, seq)| (seq, body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            written.len() as u64,
+            total,
+            "every row written ahead has a seq"
+        );
+        written
+    }
+}
+
+async fn write_ahead(
+    host: &dyn LogHost,
+    scope: &str,
+    rows: &[(u64, String)],
+) -> Result<(), StoreError> {
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start;
+        let mut bytes = 0;
+        while let Some((_, body)) = rows.get(end) {
+            if end > start && bytes + body.len() > APPEND_BYTES_MAX {
+                break;
+            }
+            bytes += body.len();
+            end += 1;
+        }
+        assert!(end > start, "an append written ahead carries a row");
+        crate::sim::appended(bytes);
+        host.append(scope, &rows[start..end]).await?;
+        start = end;
+    }
+    Ok(())
+}
+
 const fn snapshot_level(due: bool, bound: bool) -> i32 {
     if due && !bound {
         codec::FAST_LEVEL
@@ -2790,6 +3040,7 @@ pub struct Follower {
     history: History,
     host: Arc<dyn LogHost>,
     next: u64,
+    on_hand: BTreeMap<u64, String>,
     previous: Option<Previous>,
     raw: Arc<dyn LogHost>,
     scope: Arc<str>,
@@ -2818,6 +3069,7 @@ impl Follower {
             history: History::default(),
             host,
             next: FIRST_ROW,
+            on_hand: BTreeMap::new(),
             previous: None,
             raw,
             scope,
@@ -2892,7 +3144,8 @@ impl Follower {
             self.fold.start_segment(first);
         }
         self.next = last + 1;
-        let mut stored = unsectioned(stored);
+        let (mut stored, apart) = apart(stored);
+        self.on_hand.extend(apart);
         if stored.is_empty() {
             self.held = Vec::new();
             return Ok(0);
@@ -2916,9 +3169,20 @@ impl Follower {
                         .count()
             });
         let tail = stored.split_off(headed);
+        let folded = tail.last().or(stored.last()).map(|(seq, _)| *seq);
         self.fold_rows(stored, None)?;
         self.warm_blobs().await?;
         self.fold_rows(tail, None)?;
+        if let Some(folded) = folded {
+            self.on_hand = self.on_hand.split_off(&folded);
+        }
+        if self
+            .held
+            .first()
+            .is_some_and(|(_, body)| stamps::tag(body) == Some(SNAPSHOT))
+        {
+            self.on_hand.clear();
+        }
         Ok(taken)
     }
 
@@ -2929,6 +3193,7 @@ impl Follower {
     ) -> Result<Option<TailRow>, StoreError> {
         let mut extensible = extensible;
         let mut tail_row = None;
+        let mut hand = std::mem::take(&mut self.on_hand);
         let last = stored
             .iter()
             .rposition(|(_, body)| stamps::tag(body) == Some(SNAPSHOT))
@@ -2978,7 +3243,10 @@ impl Follower {
             {
                 tail_row = extensible.take();
             }
-            self.fold.load(row.seq, &row.plain)?;
+            self.fold.hand(std::mem::take(&mut hand));
+            let loaded = self.fold.load(row.seq, &row.plain);
+            hand = self.fold.unhand();
+            loaded?;
             if let Some((seq, parts)) = last
                 && row.seq == seq
             {
@@ -2988,6 +3256,7 @@ impl Follower {
             self.history.extend(row.plain.as_bytes());
             Ok(true)
         })?;
+        self.on_hand = hand;
         Ok(tail_row)
     }
 
@@ -3004,6 +3273,7 @@ impl Follower {
                     seq: *seq,
                 });
         let tail_row = self.fold_rows(held, extensible)?;
+        self.on_hand.clear();
         self.warm_blobs().await?;
         let next = self.next;
         let tail_rows = usize::try_from(match (self.snapshot_row, self.first) {
@@ -3081,6 +3351,8 @@ impl Follower {
             finished: Arc::clone(&finished),
             running: false,
             max_tail: None,
+            max_rows: None,
+            cost_ratio: None,
             chain_bytes: None,
             ratio: SNAPSHOT_RATIO,
             retain: None,
@@ -3196,8 +3468,16 @@ impl Writer {
         Ok((size, rewrite))
     }
 
-    fn decide(&mut self, ratio: usize, tail: usize, size: usize, rewrite: usize) -> bool {
-        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite {
+    fn decide(
+        &mut self,
+        (ratio, cost): (usize, Option<usize>),
+        tail: usize,
+        size: usize,
+        rewrite: usize,
+    ) -> bool {
+        let cost = cost.filter(|_| !crate::sim::mutated(crate::sim::Mutation::SnapshotCostIgnored));
+        let paid = cost.map_or(0, |cost| cost * size);
+        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite && tail >= paid {
             return true;
         }
         let due = (ratio * size).saturating_sub(self.snapshot);
@@ -3217,7 +3497,12 @@ impl Writer {
             _ => due,
         };
         self.tried = Some((tail, size));
-        self.check = self.snapshot.max(due).max(projected).max(ratio * rewrite);
+        self.check = self
+            .snapshot
+            .max(due)
+            .max(projected)
+            .max(ratio * rewrite)
+            .max(paid);
         assert!(
             self.check >= self.snapshot,
             "a declined snapshot keeps its check"
@@ -3234,6 +3519,7 @@ impl Writer {
             keep_fact,
             written_len,
             sectioned_rows,
+            ahead_rows,
         } = *sealing;
         let packed = part.head;
         let rewritten = part.sections.bytes + part.index.bytes;
@@ -3244,20 +3530,19 @@ impl Writer {
             part.index.root,
         );
         self.stats.run_fresh += part.index.run_fresh;
+        self.stats.run_bytes += part.index.run_bytes as u64;
         self.stats.run_entries += part
             .index
             .run_written
             .as_ref()
             .map_or(0, |(_, held)| held.len() as u64);
-        self.fold.runs_indexed(
-            part.index.runs,
-            &part.index.merged,
-            part.index.run_written,
-        );
+        self.fold
+            .runs_indexed(part.index.runs, &part.index.merged, part.index.run_written);
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
-        self.fold
-            .ending(Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows));
+        self.fold.ending(
+            Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows - ahead_rows),
+        );
         self.fold.seal(seq, keep);
         self.fold.seal_facts(seq, keep_fact);
         self.fold.prune_ends();
@@ -3442,6 +3727,8 @@ pub struct Writing {
     finished: Arc<AtomicU64>,
     running: bool,
     max_tail: Option<usize>,
+    max_rows: Option<usize>,
+    cost_ratio: Option<usize>,
     chain_bytes: Option<usize>,
     ratio: usize,
     retain: Option<usize>,
@@ -3594,6 +3881,26 @@ impl TurnLog {
     #[must_use]
     pub fn max_tail_bytes(self, max: Option<usize>) -> Self {
         self.configure(move |writing| writing.max_tail = max);
+        self
+    }
+
+    #[must_use]
+    pub fn snapshot_cost_ratio(self, ratio: Option<usize>) -> Self {
+        assert!(
+            ratio.is_none_or(|ratio| ratio > 0),
+            "a snapshot cost ratio weighs the tail against a snapshot"
+        );
+        self.configure(move |writing| writing.cost_ratio = ratio);
+        self
+    }
+
+    #[must_use]
+    pub fn max_tail_rows(self, max: Option<usize>) -> Self {
+        assert!(
+            max.is_none_or(|max| max > 1),
+            "a tail bound in rows leaves room for a row past the snapshot"
+        );
+        self.configure(move |writing| writing.max_rows = max);
         self
     }
 
@@ -4360,9 +4667,11 @@ impl Writing {
         let Some(bytes_max) = budget.bytes_max() else {
             return self.stored_batch(owners).await;
         };
+        let share = bytes_max / READS_IN_BUDGET;
+        assert!(share > 0, "a memory budget holds a read");
         let batch_bytes = self
             .limit
-            .map_or(bytes_max, |limit| bytes_max.min(limit as u64));
+            .map_or(share, |limit| share.min(limit as u64));
         let writer = &mut self.writer;
         writer.live()?;
         locate(
@@ -4390,6 +4699,9 @@ impl Writing {
                 }
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
+            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+                self.writer.chains.reads = Reads::default();
+            }
             drop(reserved);
             start += taken;
         }
@@ -4499,10 +4811,16 @@ async fn blobs(
     .await?;
     let fold = &*fold;
     let mut found = BTreeMap::new();
+    let mut pointed = BTreeMap::new();
+    let mut ahead = BTreeMap::new();
     let mut sealed: BTreeMap<u64, (Paged, Vec<Digest>)> = BTreeMap::new();
     for digest in digests {
         if fold.blob_resident(digest) {
             found.insert(*digest, fold.blob(digest)?.to_owned());
+            continue;
+        }
+        if let Some(body) = fold.blob_body(digest) {
+            pointed.insert(*digest, body);
             continue;
         }
         let paged = *located
@@ -4519,7 +4837,9 @@ async fn blobs(
     for (paged, wanted) in sealed.into_values() {
         let segment = paged.segment();
         let end = paged.end();
-        let stored = segment_rows(host.scan(scope, segment.row, end).await?, paged.recorded());
+        let (stored, apart) =
+            segment_apart(host.scan(scope, segment.row, end).await?, paged.recorded());
+        ahead.extend(apart);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -4531,21 +4851,39 @@ async fn blobs(
         each_row(stored, &mut History::default(), |row| {
             plain += row.plain.len() as u64;
             for record in row.records()? {
-                if let Record::Stored { key, value } = record
-                    && let Some(digest) = keys.get(&key)
-                    && Digest::of(value.as_bytes()) == *digest
-                {
-                    let json = serde_json::from_str::<Box<RawValue>>(&value)
-                        .map_err(|_| FoldError::CorruptBlob { digest: *digest })?;
-                    found.insert(*digest, json);
+                match record {
+                    Record::Stored { key, value } => {
+                        if let Some(digest) = keys.get(&key)
+                            && Digest::of(value.as_bytes()) == *digest
+                        {
+                            let json = serde_json::from_str::<Box<RawValue>>(&value)
+                                .map_err(|_| FoldError::CorruptBlob { digest: *digest })?;
+                            found.insert(*digest, json);
+                        }
+                    }
+                    Record::Body {
+                        bytes,
+                        key,
+                        row,
+                        rows,
+                    } => {
+                        if let Some(digest) = keys.get(&key) {
+                            pointed.insert(*digest, Body { bytes, row, rows });
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(true)
         })?;
-        if let Some(missing) = wanted.iter().find(|digest| !found.contains_key(*digest)) {
+        if let Some(missing) = wanted
+            .iter()
+            .find(|digest| !found.contains_key(*digest) && !pointed.contains_key(*digest))
+        {
             return Err(FoldError::MissingBlob { digest: *missing }.into());
         }
     }
+    bodies(host, scope, (pointed, ahead), &mut found).await?;
     nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
         monotonic_counter.nc.turnlog.blob_lookups = 1_u64,
         monotonic_counter.nc.turnlog.blobs_wanted = looked,
@@ -5445,6 +5783,7 @@ impl Writing {
         let revived = writer.fold.revive(&writer.buffer);
         writer.buffer.extend(revived);
         let seq = writer.next;
+        let start = seq;
         let previous = writer.fold.seq();
         let recovered = writer
             .buffer
@@ -5475,11 +5814,18 @@ impl Writing {
         )
         .await?;
         let mut spare = codec::Spare::default();
+        let mut ahead = Ahead::of(&writer.buffer, &mut spare, self.limit)?;
+        let ahead_rows = ahead.as_ref().map_or(0, Ahead::rows);
+        writer.fold.point_ahead(
+            ahead
+                .as_ref()
+                .map_or_else(BTreeMap::new, |ahead| ahead.pointers(seq)),
+        );
         let mut placing = placing(
             &writer.fold,
             &writer.history,
             &writer.buffer,
-            seq,
+            seq + ahead_rows,
             self.limit,
             self.chain_bytes,
         )?;
@@ -5498,6 +5844,12 @@ impl Writing {
                         .is_some_and(|placing| placing.keys.contains(key))
                     && !crate::sim::mutated(crate::sim::Mutation::PlacedInline)
                 {
+                    continue;
+                }
+                if let Record::Stored { key, .. } = record
+                    && let Some(body) = writer.fold.ahead_body(key)
+                {
+                    written.push(Cow::Owned(body.record(key)));
                     continue;
                 }
                 written.push(match record {
@@ -5567,7 +5919,10 @@ impl Writing {
             .is_some_and(|rows| writer.tail_rows + placed_rows >= rows);
         let bound = self
             .max_tail
-            .is_some_and(|max| writer.tail_plain + plain.len() >= max);
+            .is_some_and(|max| writer.tail_plain + plain.len() >= max)
+            || self
+                .max_rows
+                .is_some_and(|max| writer.tail_rows + placed_rows + 1 >= max);
         let held = self
             .tail_min
             .is_some_and(|min| writer.tail + body.len() < min);
@@ -5585,7 +5940,9 @@ impl Writing {
             _ => None,
         };
         let written = match estimate {
-            Some((size, rewrite)) => writer.decide(self.ratio, tail, size, rewrite),
+            Some((size, rewrite)) => {
+                writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite)
+            }
             None => due || bound,
         };
         let declined = estimate.is_some() && !written;
@@ -5641,7 +5998,8 @@ impl Writing {
             .await?;
             writer.stats.collected += writer.fold.collect(&writer.collectable) as u64;
             let level = snapshot_level(due, bound);
-            let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
+            let limit = ahead_limit(self.limit);
+            let sections = sections(&mut spare, &writer.fold, seq, level, limit, self.ratio)?;
             let mut leaves = writer.fold.recounted_leaves(&sections.entries);
             if self.retain.is_some()
                 && Formats::writes(Layout::Compacted)
@@ -5695,8 +6053,11 @@ impl Writing {
                 )
                 .await?;
             }
-            let index = index(&mut spare, &writer.fold, &sections, level, self.limit)?;
-            let head = index.next;
+            let index = index(&mut spare, &writer.fold, &sections, level, limit)?;
+            let head = index.next + ahead_rows;
+            if let Some(ahead) = &ahead {
+                writer.fold.point_ahead(ahead.pointers(index.next));
+            }
             for turn in &recovered {
                 writer.fold.recovered_at(turn, head);
             }
@@ -5764,7 +6125,7 @@ impl Writing {
             if due
                 || bound
                 || unmeasured
-                || (!declined && writer.decide(self.ratio, tail, size, rewrite))
+                || (!declined && writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite))
             {
                 snapshot = Some(Partitioned {
                     head: packed,
@@ -5782,6 +6143,8 @@ impl Writing {
         }
         if snapshot.is_some() {
             placing = None;
+        } else if let Some(ahead) = &ahead {
+            writer.fold.point_ahead(ahead.pointers(seq));
         }
         let mut boundary = None;
         if snapshot.is_none() && writer.fold.hot_bytes() > writer.state {
@@ -5791,9 +6154,14 @@ impl Writing {
             }
         }
         let seq = snapshot.as_ref().map_or_else(
-            || seq + placing.as_ref().map_or(0, |placing| placing.section.rows),
+            || seq + ahead_rows + placing.as_ref().map_or(0, |placing| placing.section.rows),
             |part| part.seq,
         );
+        let past = if snapshot.is_some() {
+            seq
+        } else {
+            start + ahead_rows
+        };
         let body_len = body.len();
         let written = match (&mut snapshot, &mut boundary) {
             (Some(part), _) => std::mem::take(&mut part.head.packed),
@@ -5820,6 +6188,7 @@ impl Writing {
             (None, None, Some(tail))
                 if self.rows.is_some()
                     && placing.is_none()
+                    && ahead_rows == 0
                     && recovered.is_empty()
                     && stored.len() == 1
                     && codec::extensible(&stored[0].1)
@@ -5864,6 +6233,14 @@ impl Writing {
             .iter()
             .map(|(_, body)| body.len() as u64)
             .sum::<u64>();
+        let (sectioned, mut written_ahead) = if snapshot.is_some() && ahead_limit(None).is_some() {
+            (Vec::new(), sectioned)
+        } else {
+            (sectioned, Vec::new())
+        };
+        if let Some(ahead) = ahead.take() {
+            written_ahead.extend(ahead.written(past - ahead_rows));
+        }
         let appended = if sectioned.is_empty() {
             Cow::Borrowed(stored.as_slice())
         } else {
@@ -5917,7 +6294,18 @@ impl Writing {
             keep_fact,
             written_len,
             snapshot,
+            ahead_rows,
         };
+        let wrote_ahead = !written_ahead.is_empty();
+        self.written_ahead(&written_ahead, past).await?;
+        drop(written_ahead);
+        crate::sim::appended(
+            appended
+                .iter()
+                .chain(kept)
+                .map(|(_, body)| body.len())
+                .sum(),
+        );
         let mut riding = Vec::new();
         while let Ok(ride) = self.writer.riders.try_recv() {
             riding.push(ride);
@@ -6000,6 +6388,9 @@ impl Writing {
             }
             Err(unsettled) => unsettled,
         };
+        if wrote_ahead && !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped) {
+            self.writer.next = past;
+        }
         let fold = self.writer.fold.clone();
         self.writer.attempts.push(Attempt {
             op,
@@ -6018,6 +6409,36 @@ impl Writing {
             .buffer
             .is_empty()
             .then_some((seq, index == current && carried && explicit)))
+    }
+
+    async fn written_ahead(&mut self, rows: &[(u64, String)], past: u64) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            rows.last().is_some_and(|(seq, _)| *seq < past),
+            "rows written ahead precede the row they lead to"
+        );
+        if let Err(error) = write_ahead(&*self.host, &self.scope, rows).await {
+            if !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped) {
+                self.writer.next = past;
+            }
+            if matches!(error, StoreError::Fenced) {
+                self.writer.fenced.store(true, Ordering::Release);
+            }
+            return Err(error);
+        }
+        let writer = &mut self.writer;
+        let landed = writer.fold.land_ahead();
+        for record in &mut writer.buffer {
+            if let Record::Stored { key, .. } = record
+                && let Some(body) = landed.get(key)
+            {
+                *record = body.record(key);
+            }
+        }
+        writer.tail_rows += rows.len();
+        Ok(())
     }
 
     fn land(&mut self, landing: Landing, extended: Option<usize>) -> u64 {
@@ -6041,8 +6462,14 @@ impl Writing {
             keep_fact,
             written_len,
             snapshot,
+            ahead_rows,
         } = landing;
         let writer = &mut self.writer;
+        let pending = writer.fold.land_ahead();
+        assert!(
+            pending.is_empty(),
+            "a commit's blobs land ahead of it, before it is sent"
+        );
         writer.tail_row = match (extended, &snapshot) {
             (Some(merged), _) => Some(TailRow { bytes: merged, seq }),
             (None, None) if !boundary && extensible => Some(TailRow { bytes, seq }),
@@ -6089,6 +6516,7 @@ impl Writing {
                     keep_fact,
                     written_len,
                     sectioned_rows,
+                    ahead_rows,
                 };
                 writer.snapshotted(part, &sealing);
             }

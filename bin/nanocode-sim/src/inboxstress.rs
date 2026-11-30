@@ -345,6 +345,8 @@ async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Pr
         host_call_bound: None,
         max_row_bytes: None,
         max_tail_bytes: None,
+        max_tail_rows: None,
+        snapshot_cost_ratio: None,
         restarts: u64::MAX,
         retain_finished: None,
         retired_max: None,

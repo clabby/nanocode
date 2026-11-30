@@ -13,7 +13,7 @@ use nanocode::{
     ClaudeClient, HarnessFamily, ModelSelection, Nanocode, Thinking, Tools,
     antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Route},
     backend::Prompt,
-    claude::transport::SenderTransport,
+    claude::{sim::Mutation as ClaudeMutation, transport::SenderTransport},
     codex::transport::host::{
         ConnectedHost, HostConnectRequest, HostError, HostFuture, HostHttpResponse, HostTransport,
         send_http,
@@ -26,9 +26,12 @@ use nanocode::{
     },
     turnlog::OneLog,
 };
+use nanocode_backend_codex::sim::Mutation as CodexMutation;
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
+
+mod identified;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -64,15 +67,23 @@ const DRIVES_MAX: u64 = 8;
 pub enum HostInterruptMutation {
     None,
     InterruptIgnored,
+    CodexIdentifiedRefused,
+    ClaudeIdentifiedRefused,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 1] = [Self::InterruptIgnored];
+    const ALL: [Self; 3] = [
+        Self::InterruptIgnored,
+        Self::CodexIdentifiedRefused,
+        Self::ClaudeIdentifiedRefused,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::InterruptIgnored => "interrupt_ignored",
+            Self::CodexIdentifiedRefused => "codex_identified_refused",
+            Self::ClaudeIdentifiedRefused => "claude_identified_refused",
         }
     }
 
@@ -92,8 +103,22 @@ impl HostInterruptMutation {
 
     fn apply(self) {
         nanocode_http::sim::mutate(match self {
-            Self::None => HttpMutation::None,
             Self::InterruptIgnored => HttpMutation::InterruptIgnored,
+            Self::None | Self::CodexIdentifiedRefused | Self::ClaudeIdentifiedRefused => {
+                HttpMutation::None
+            }
+        });
+        nanocode_backend_codex::sim::mutate(match self {
+            Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
+            Self::None | Self::InterruptIgnored | Self::ClaudeIdentifiedRefused => {
+                CodexMutation::None
+            }
+        });
+        nanocode::claude::sim::mutate(match self {
+            Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
+            Self::None | Self::InterruptIgnored | Self::CodexIdentifiedRefused => {
+                ClaudeMutation::None
+            }
         });
     }
 }
@@ -105,6 +130,7 @@ pub struct HostInterruptStats {
     pub epochs: u64,
     pub interrupts: u64,
     pub failures: u64,
+    pub identified: u64,
     pub model_calls: u64,
 }
 
@@ -115,6 +141,7 @@ impl HostInterruptStats {
         self.epochs += other.epochs;
         self.interrupts += other.interrupts;
         self.failures += other.failures;
+        self.identified += other.identified;
         self.model_calls += other.model_calls;
     }
 }
@@ -561,22 +588,27 @@ fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocod
     .map_err(|error| format!("runtime build: {error}"))
 }
 
-async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>) -> Result<Process, String> {
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let policy = nanocode::turnlog::Policy {
+fn log_policy() -> nanocode::turnlog::Policy {
+    nanocode::turnlog::Policy {
         chain_bytes_max: None,
         effects: nanocode::turnlog::Effects::default(),
         host_call_bound: None,
         max_row_bytes: None,
         max_tail_bytes: None,
+        max_tail_rows: None,
+        snapshot_cost_ratio: None,
         restarts: u64::MAX,
         retain_finished: None,
         retired_max: None,
         snapshot_ratio: 2,
         snapshot_rows: None,
         wakes_max: None,
-    };
-    let parts = crate::onelog::parts(host, "sim", policy)
+    }
+}
+
+async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>) -> Result<Process, String> {
+    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
+    let parts = crate::onelog::parts(host, "sim", log_policy())
         .await
         .map_err(|error| format!("turn log: {error}"))?;
     parts.log.settle_durably();
@@ -872,6 +904,26 @@ fn simulate(seed: u64) -> Outcome {
         );
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+        }
+    }
+    for backend in BACKENDS {
+        for policy in identified::POLICIES {
+            if !policy.reaches(backend) {
+                continue;
+            }
+            let (failed, calls) = identified::simulate_case(seed, backend, policy);
+            stats.identified += 1;
+            stats.model_calls += calls;
+            digest = fnv(
+                digest,
+                format!("identified {backend:?} {policy:?} {calls}").as_bytes(),
+            );
+            if !failed.is_empty() {
+                wrong.push(format!(
+                    "identified child {backend:?} {policy:?}: {}",
+                    failed.join("; ")
+                ));
+            }
         }
     }
     Outcome {

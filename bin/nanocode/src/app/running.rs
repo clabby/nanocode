@@ -46,6 +46,7 @@ pub(super) fn run(
             finder_dismissed: None,
             command_choice: None,
             workspace_files: None,
+            workspace_skills: None,
             files_loading: false,
             attachments: Vec::new(),
             attachments_by_id: HashMap::new(),
@@ -94,6 +95,7 @@ pub(super) fn run(
                 .map(|title| crate::naming::Naming::Chosen { title }),
             rewinds: Vec::new(),
             boundary: None,
+            slash: crate::slash::Slash::default(),
         };
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();
@@ -107,6 +109,7 @@ pub(super) fn run(
         if let Some(link) = &app.host.config.tab {
             app.notice(NoticeLevel::Info, crate::host::tab_notice(link));
         }
+        app.show_last_session(launch.last_session);
         forward_runners(launch.runner_events, app.tx.clone());
         if let Some(notices) = app.host.config.clients.notifying() {
             forward_notices(notices, app.tx.clone());

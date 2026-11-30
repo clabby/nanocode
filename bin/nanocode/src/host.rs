@@ -282,6 +282,10 @@ impl ModelClients {
         self
     }
 
+    pub fn mcp_server_names(&self) -> impl Iterator<Item = &str> {
+        self.mcp_servers.iter().map(|(name, _)| name.as_str())
+    }
+
     #[must_use]
     pub fn mcp_server(
         mut self,

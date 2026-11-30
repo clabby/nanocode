@@ -338,6 +338,8 @@ async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>, inbox: &Arc<Inbox>) -> Result<
         host_call_bound: None,
         max_row_bytes: None,
         max_tail_bytes: None,
+        max_tail_rows: None,
+        snapshot_cost_ratio: None,
         restarts: u64::MAX,
         retain_finished: None,
         retired_max: None,
@@ -395,7 +397,10 @@ async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>, inbox: &Arc<Inbox>) -> Result<
     })
 }
 
-pub(crate) async fn pumped<T>(pump: &mut HostFuture<'static, ()>, work: impl Future<Output = T>) -> T {
+pub(crate) async fn pumped<T>(
+    pump: &mut HostFuture<'static, ()>,
+    work: impl Future<Output = T>,
+) -> T {
     let mut work = pin!(work);
     let mut pumping = true;
     std::future::poll_fn(|context| {

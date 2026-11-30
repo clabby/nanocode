@@ -1,8 +1,9 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
-    ops::Bound,
+    ops::{Bound, Range},
 };
 
 use nanocode_durability_core::{
@@ -502,6 +503,70 @@ fn blob_entries(page: u32, value: &str) -> Result<(Vec<Digest>, Vec<u64>), Store
 }
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Body {
+    pub(crate) bytes: u64,
+    pub(crate) row: u64,
+    pub(crate) rows: u64,
+}
+
+impl Body {
+    pub(crate) const fn range(self) -> Range<u64> {
+        self.row..self.row + self.rows
+    }
+
+    pub(crate) fn record(self, key: &str) -> Record {
+        Record::Body {
+            bytes: self.bytes,
+            key: key.to_owned(),
+            row: self.row,
+            rows: self.rows,
+        }
+    }
+}
+
+pub(crate) fn body_value(
+    digest: &Digest,
+    body: Body,
+    rows: Vec<(u64, String)>,
+) -> Result<Box<RawValue>, StoreError> {
+    let missing = || StoreError::from(FoldError::MissingBlob { digest: *digest });
+    let count = u64::try_from(rows.len()).map_err(|_| missing())?;
+    let mut rows = rows.into_iter();
+    let Some((first, mut joined)) = rows.next() else {
+        return Err(missing());
+    };
+    if first != body.row || count != body.rows {
+        return Err(missing());
+    }
+    for (_, part) in rows {
+        let rest = part.strip_prefix(crate::codec::PART).ok_or_else(missing)?;
+        joined.push_str(rest);
+    }
+    let opened = crate::formats::open(first, &joined)?;
+    if opened.tag != crate::codec::SECTION {
+        return Err(missing());
+    }
+    let plain = crate::codec::unpack(&joined[opened.body..], &[])?;
+    drop(joined);
+    let plain = String::from_utf8(plain)
+        .map_err(|error| invalid(format!("blob rows at {first} are not UTF-8: {error}")))?;
+    let mut records = crate::decode(&plain)?;
+    drop(plain);
+    let key = digest.key();
+    let value = records.drain(..).find_map(|record| match record {
+        Record::Stored { key: held, value } if held == key.as_str() => Some(value),
+        _ => None,
+    });
+    let Some(value) = value else {
+        return Err(missing());
+    };
+    if Digest::of(value.as_bytes()) != *digest || value.len() as u64 != body.bytes {
+        return Err(FoldError::CorruptBlob { digest: *digest }.into());
+    }
+    RawValue::from_string(value).map_err(|_| FoldError::CorruptBlob { digest: *digest }.into())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedAt {
@@ -757,6 +822,9 @@ pub struct Fold {
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
     stored: BTreeMap<String, String>,
+    bodies: BTreeMap<String, Body>,
+    ahead: BTreeMap<String, Body>,
+    on_hand: BTreeMap<u64, String>,
     retired: BTreeMap<u128, Retired>,
     retired_runs: RetiredRuns,
     turns: Vec<Turn>,
@@ -1268,7 +1336,11 @@ impl Fold {
         };
         for slot in slots {
             let run = &self.runs[&slot];
-            if run.chunks.values().any(|chunk| matches!(chunk, Page::Cold(_))) {
+            if run
+                .chunks
+                .values()
+                .any(|chunk| matches!(chunk, Page::Cold(_)))
+            {
                 return Resolution::Cold;
             }
             let Some((_, page)) = run
@@ -1345,7 +1417,11 @@ impl Fold {
             .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
             .map(|(owner, _)| owner.clone())
             .collect::<BTreeSet<_>>();
-        keys.extend(self.base_held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
+        keys.extend(
+            self.base_held
+                .range::<str, _>(range)
+                .map(|(owner, _)| owner.clone()),
+        );
         for held in self.run_entries.values() {
             keys.extend(held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
         }
@@ -1419,10 +1495,13 @@ impl Fold {
         let pages = slots
             .iter()
             .flat_map(|slot| {
-                self.runs[slot].pages.iter().filter_map(|(first, page)| match page {
-                    Page::Cold(section) => Some((*slot, first.clone(), *section)),
-                    Page::Loaded(_) => None,
-                })
+                self.runs[slot]
+                    .pages
+                    .iter()
+                    .filter_map(|(first, page)| match page {
+                        Page::Cold(section) => Some((*slot, first.clone(), *section)),
+                        Page::Loaded(_) => None,
+                    })
             })
             .collect();
         (chunks, pages)
@@ -1513,9 +1592,11 @@ impl Fold {
         if self.runs.is_empty() {
             return Vec::new();
         }
-        self.cold_run_pages(records.iter().filter_map(owner_of).filter(|owner| {
-            matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
-        }))
+        self.cold_run_pages(
+            records.iter().filter_map(owner_of).filter(|owner| {
+                matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
+            }),
+        )
     }
 
     pub(crate) fn all_cold_run_pages(&self) -> Vec<(u64, String, Section)> {
@@ -1568,7 +1649,16 @@ impl Fold {
         }
         run.chunks.insert(first.to_owned(), Page::Loaded(section));
         drop(end);
-        self.settle_range("", None)
+        let waiting = self
+            .owners
+            .iter()
+            .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
+            .map(|(owner, _)| owner.clone())
+            .collect::<Vec<_>>();
+        for owner in waiting {
+            self.settle(&owner)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_paged(
@@ -1668,7 +1758,10 @@ impl Fold {
         let mut slot = None;
         for record in records {
             match record {
-                Record::Run { slot: listed, entries } => {
+                Record::Run {
+                    slot: listed,
+                    entries,
+                } => {
                     if slot.is_some_and(|last| last >= listed) {
                         return Err(invalid(format!(
                             "an index root lists run {listed} after run {}",
@@ -2230,7 +2323,14 @@ impl Fold {
             self.filters.insert(section.row, filter.into_boxed_slice());
             self.base_held.retain(|owner, _| {
                 owner.as_str() < first.as_str()
-                    || self.pages.range::<str, _>((Bound::Excluded(first.as_str()), Bound::Included(owner.as_str()))).next().is_some()
+                    || self
+                        .pages
+                        .range::<str, _>((
+                            Bound::Excluded(first.as_str()),
+                            Bound::Included(owner.as_str()),
+                        ))
+                        .next()
+                        .is_some()
             });
             self.pages.insert(first, Page::Cold(section));
         }
@@ -3674,9 +3774,14 @@ impl Fold {
             let cut = self.fact_cut(keep);
             for key in self.blob_keys(|seq| seq < cut) {
                 self.stored.remove(&key);
+                self.bodies.remove(&key);
             }
         }
-        self.fact_row = row;
+        self.fact_row = self
+            .bodies
+            .values()
+            .map(|body| body.row)
+            .fold(row, u64::min);
         self.folded_through = self.next_fact() - 1;
     }
 
@@ -3880,6 +3985,49 @@ impl Fold {
         self.stored.contains_key(digest.key().as_str())
     }
 
+    pub(crate) fn blob_body(&self, digest: &Digest) -> Option<Body> {
+        self.bodies.get(digest.key().as_str()).copied()
+    }
+
+    pub(crate) fn body_ranges(&self) -> Vec<Range<u64>> {
+        self.bodies.values().map(|body| body.range()).collect()
+    }
+
+    pub(crate) fn point_ahead(&mut self, pointers: BTreeMap<String, Body>) {
+        assert!(
+            pointers.keys().all(|key| self.stored.contains_key(key)),
+            "a blob written ahead is resident until its commit lands"
+        );
+        self.ahead = pointers;
+    }
+
+    pub(crate) fn ahead_body(&self, key: &str) -> Option<Body> {
+        self.ahead.get(key).copied()
+    }
+
+    pub(crate) fn land_ahead(&mut self) -> BTreeMap<String, Body> {
+        let landed = std::mem::take(&mut self.ahead);
+        for (key, body) in &landed {
+            let removed = self.stored.remove(key);
+            assert!(removed.is_some(), "a blob written ahead was resident");
+            self.bodies.insert(key.clone(), *body);
+        }
+        assert!(
+            self.ahead.is_empty(),
+            "landed rows leave no pointer pending"
+        );
+        landed
+    }
+
+    pub(crate) fn hand(&mut self, rows: BTreeMap<u64, String>) {
+        assert!(self.on_hand.is_empty(), "a fold holds one batch of rows");
+        self.on_hand = rows;
+    }
+
+    pub(crate) fn unhand(&mut self) -> BTreeMap<u64, String> {
+        std::mem::take(&mut self.on_hand)
+    }
+
     #[must_use]
     pub fn unowned_stored(&self) -> usize {
         self.stored.keys().filter(|key| !key.contains('\n')).count()
@@ -3889,7 +4037,11 @@ impl Fold {
         let cut = self.fact_cut(keep_fact);
         self.blob_keys(|seq| seq >= cut)
             .into_iter()
-            .filter(|key| self.stored.contains_key(key))
+            .filter(|key| {
+                self.stored.contains_key(key)
+                    || self.bodies.contains_key(key)
+                    || self.ahead.contains_key(key)
+            })
             .collect()
     }
 
@@ -4646,15 +4798,25 @@ impl Fold {
             .flatten()
     }
 
-    fn value<'a>(&'a self, value: &'a Value) -> Result<&'a RawValue, StoreError> {
+    fn value<'a>(&'a self, value: &'a Value) -> Result<Cow<'a, RawValue>, StoreError> {
         match value {
-            Value::Inline(json) => Ok(json),
+            Value::Inline(json) => Ok(Cow::Borrowed(json)),
             Value::Blob(blob) => {
                 let digest = self
                     .values
                     .digest(*blob)
                     .ok_or_else(|| invalid(format!("blob {} was never interned", blob.index())))?;
-                self.blob(digest).map_err(StoreError::from)
+                match (self.blob(digest), self.blob_body(digest)) {
+                    (Err(FoldError::MissingBlob { .. }), Some(body)) => {
+                        let rows = self
+                            .on_hand
+                            .range(body.range())
+                            .map(|(seq, row)| (*seq, row.clone()))
+                            .collect::<Vec<_>>();
+                        body_value(digest, body, rows).map(Cow::Owned)
+                    }
+                    (found, _) => found.map(Cow::Borrowed).map_err(StoreError::from),
+                }
             }
         }
     }
@@ -4721,8 +4883,8 @@ impl Fold {
     }
 
     fn lower_input(&mut self, seq: u64, input: &Input<Value>) -> Result<(), StoreError> {
-        let prompt = self.value(&input.value)?.to_owned();
-        let metadata = self.value(&input.metadata)?.to_owned();
+        let prompt = self.value(&input.value)?.into_owned();
+        let metadata = self.value(&input.metadata)?.into_owned();
         let record = match &input.kind {
             InputKind::Prompt => Record::Admitted {
                 digest: input_digest(&prompt, input.hand.as_deref()),
@@ -4801,11 +4963,13 @@ impl Fold {
                     bytes.get()
                         + match value {
                             Value::Inline(json) => json.get().len() as u64,
-                            Value::Blob(blob) => self
-                                .values
-                                .digest(*blob)
-                                .and_then(|digest| self.stored.get(digest.key().as_str()))
-                                .map_or(0, |json| json.len() as u64),
+                            Value::Blob(blob) => self.values.digest(*blob).map_or(0, |digest| {
+                                let key = digest.key();
+                                self.stored.get(key.as_str()).map_or_else(
+                                    || self.bodies.get(key.as_str()).map_or(0, |body| body.bytes),
+                                    |json| json.len() as u64,
+                                )
+                            }),
                         },
                 );
                 Ok(())
@@ -5376,6 +5540,26 @@ impl Fold {
                 self.dead.remove(key);
                 self.stored.insert(key.clone(), value.clone());
             }
+            Record::Body {
+                bytes,
+                key,
+                row,
+                rows,
+            } => {
+                if *rows == 0 {
+                    return Err(invalid(format!("blob {key} points at no rows")));
+                }
+                self.stored.remove(key);
+                self.fact_row = self.fact_row.min(*row);
+                self.bodies.insert(
+                    key.clone(),
+                    Body {
+                        bytes: *bytes,
+                        row: *row,
+                        rows: *rows,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -5737,7 +5921,9 @@ impl Fold {
         }
         self.wakes.records(&mut take)?;
         for key in &resident_blobs {
-            if let Some(value) = self.stored.get(key) {
+            if let Some(body) = self.ahead.get(key).or_else(|| self.bodies.get(key)) {
+                take(body.record(key))?;
+            } else if let Some(value) = self.stored.get(key) {
                 take(Record::Stored {
                     key: key.clone(),
                     value: value.clone(),

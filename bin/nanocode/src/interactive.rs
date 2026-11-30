@@ -75,6 +75,10 @@ pub(super) fn interactive(
             drop(terminal);
             return Err("--resume and --continue require durability; remove --ephemeral".into());
         }
+        let last_session = match resume.is_none() && !pick_session && reload.is_none() {
+            true => crate::slash::last_session(&prepared.host).await,
+            false => crate::slash::LastSession::NotChecked,
+        };
         app::run(
             app::Launch {
                 host: prepared.host,
@@ -97,6 +101,7 @@ pub(super) fn interactive(
                 reload,
                 reload_path: args.reload_state,
                 runner_events: prepared.runner_events,
+                last_session,
             },
             terminal,
         )

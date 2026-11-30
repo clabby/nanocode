@@ -2,6 +2,7 @@ mod admission;
 mod admitbackfill;
 mod admitturns;
 mod agents;
+mod aheadfaults;
 #[cfg(unix)]
 mod alloc;
 mod antigravitydurable;
@@ -32,6 +33,7 @@ mod durable;
 mod egress;
 mod executor;
 mod facts;
+mod factsahead;
 mod factscopes;
 mod factsreads;
 mod faults;

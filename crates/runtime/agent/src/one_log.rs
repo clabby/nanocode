@@ -75,6 +75,8 @@ pub struct Policy {
     pub host_call_bound: Option<std::time::Duration>,
     pub max_row_bytes: Option<usize>,
     pub max_tail_bytes: Option<usize>,
+    pub max_tail_rows: Option<usize>,
+    pub snapshot_cost_ratio: Option<usize>,
     pub restarts: u64,
     pub retain_finished: Option<usize>,
     pub retired_max: Option<usize>,
@@ -87,6 +89,8 @@ impl Policy {
     pub const RETAIN_FINISHED: usize = 16;
     pub const MAX_TAIL_BYTES: usize = 1 << 24;
     pub const MAX_ROW_BYTES: usize = 1 << 20;
+    pub const MAX_TAIL_ROWS: usize = 1_024;
+    pub const SNAPSHOT_COST_RATIO: usize = 10;
 
     #[must_use]
     pub fn unbounded() -> Self {
@@ -96,6 +100,8 @@ impl Policy {
             host_call_bound: None,
             max_row_bytes: None,
             max_tail_bytes: None,
+            max_tail_rows: None,
+            snapshot_cost_ratio: None,
             restarts: 0,
             retain_finished: None,
             retired_max: None,
@@ -572,6 +578,14 @@ impl OneLog {
                     policy.max_tail_bytes
                 },
             )
+            .max_tail_rows(
+                if thread_scope_sim::mutated(thread_scope_sim::Mutation::TailRowsUnbounded) {
+                    None
+                } else {
+                    policy.max_tail_rows
+                },
+            )
+            .snapshot_cost_ratio(policy.snapshot_cost_ratio)
             .chain_bytes_max(policy.chain_bytes_max)
             .snapshot_ratio(policy.snapshot_ratio)
             .snapshot_rows(policy.snapshot_rows);

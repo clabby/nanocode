@@ -32,6 +32,7 @@ pub enum Mutation {
     ScopeStartsAtRowZero,
     FlipOffUnreadable,
     TailUnbounded,
+    TailRowsUnbounded,
     OpenPerRequest,
     ResidentDropsBlob,
     LegacyOpenClaims,
@@ -67,7 +68,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -93,6 +94,7 @@ impl Mutation {
         Self::ScopeWritesUntagged,
         Self::ScopeStartsAtRowZero,
         Self::TailUnbounded,
+        Self::TailRowsUnbounded,
         Self::OpenPerRequest,
         Self::ResidentDropsBlob,
         Self::CacheDueIgnoresBlob,
@@ -144,6 +146,7 @@ impl Mutation {
             Self::ScopeStartsAtRowZero => "scope_starts_at_row_zero",
             Self::FlipOffUnreadable => "flip_off_unreadable",
             Self::TailUnbounded => "tail_unbounded",
+            Self::TailRowsUnbounded => "tail_rows_unbounded",
             Self::OpenPerRequest => "open_per_request",
             Self::ResidentDropsBlob => "resident_drops_blob",
             Self::LegacyOpenClaims => "legacy_open_claims",

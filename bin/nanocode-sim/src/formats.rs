@@ -1,8 +1,10 @@
 mod durable;
 mod previous;
+mod sealhead;
 
 use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync::Arc};
 
+use nanocode::claude::sim as claude_sim;
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
     EncodedPayload, JournalState, StoreError, Tail, Transition, sim as durability_sim,
@@ -52,10 +54,13 @@ pub enum FormatsMutation {
     SealUnverified,
     PartsSnapshotted,
     RowTailUnreleasedDefault,
+    ClaudeFormatUnreleasedDefault,
+    SealedInline,
+    ProbeSkipsNode,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -66,6 +71,9 @@ impl FormatsMutation {
         Self::SealUnverified,
         Self::PartsSnapshotted,
         Self::RowTailUnreleasedDefault,
+        Self::ClaudeFormatUnreleasedDefault,
+        Self::SealedInline,
+        Self::ProbeSkipsNode,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -86,6 +94,9 @@ impl FormatsMutation {
             Self::SealUnverified => "seal_unverified",
             Self::PartsSnapshotted => "parts_snapshotted",
             Self::RowTailUnreleasedDefault => "row_tail_unreleased_default",
+            Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
+            Self::SealedInline => "sealed_inline",
+            Self::ProbeSkipsNode => "probe_skips_node",
         }
     }
 
@@ -102,7 +113,10 @@ impl FormatsMutation {
             Self::None
             | Self::StateFormatUnreleasedDefault
             | Self::DefaultReadOnlyFormat
-            | Self::RowTailUnreleasedDefault => Rule::None,
+            | Self::RowTailUnreleasedDefault
+            | Self::ClaudeFormatUnreleasedDefault
+            | Self::SealedInline
+            | Self::ProbeSkipsNode => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -123,7 +137,10 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::RowTailUnreleasedDefault => Gate::Deployed,
+            | Self::RowTailUnreleasedDefault
+            | Self::ClaudeFormatUnreleasedDefault
+            | Self::SealedInline
+            | Self::ProbeSkipsNode => Gate::Deployed,
         }
     }
 
@@ -136,11 +153,21 @@ impl FormatsMutation {
             | Self::UnwrittenLayoutAccepted
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
-            | Self::PartsSnapshotted => durability_sim::Mutation::None,
+            | Self::PartsSnapshotted
+            | Self::ClaudeFormatUnreleasedDefault => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
             Self::RowTailUnreleasedDefault => durability_sim::Mutation::RowsTailUnreleasedDefault,
+            Self::SealedInline => durability_sim::Mutation::SealedInline,
+            Self::ProbeSkipsNode => durability_sim::Mutation::ProbeSkipsNode,
+        }
+    }
+
+    const fn claude(self) -> claude_sim::Mutation {
+        match self {
+            Self::ClaudeFormatUnreleasedDefault => claude_sim::Mutation::FormatUnreleasedDefault,
+            _ => claude_sim::Mutation::None,
         }
     }
 }
@@ -154,6 +181,8 @@ pub struct FormatsStats {
     pub refusals: u64,
     pub durable_operations: u64,
     pub durable_pages: u64,
+    pub paged_head_bytes: u64,
+    pub paged_probe_pages: u64,
 }
 
 impl FormatsStats {
@@ -165,6 +194,12 @@ impl FormatsStats {
         self.refusals += other.refusals;
         self.durable_operations += other.durable_operations;
         self.durable_pages += other.durable_pages;
+        if other.paged_head_bytes > self.paged_head_bytes {
+            self.paged_head_bytes = other.paged_head_bytes;
+        }
+        if other.paged_probe_pages > self.paged_probe_pages {
+            self.paged_probe_pages = other.paged_probe_pages;
+        }
     }
 }
 
@@ -463,6 +498,23 @@ fn parse_seen(text: &str) -> Option<Vec<Seen>> {
         .collect()
 }
 
+fn claude_state(root: &Path) -> Result<(), String> {
+    let family = nanocode::claude::formats::FAMILY;
+    let generated = tidy_formats::lines(root)
+        .map_err(|error| format!("formats: generating {FORMATS}: {error}"))?;
+    let default = format!("default {family} {}", nanocode::claude::formats::writable());
+    if !generated.lines().any(|line| line == default) {
+        return Err(format!("formats: the generated defaults omit '{default}'"));
+    }
+    let refused = tidy_formats::gate(&generated, Gate::Deployed);
+    if let Some(problem) = refused.iter().find(|problem| problem.contains(family)) {
+        return Err(format!(
+            "formats: the Claude writer's default is refused: {problem}"
+        ));
+    }
+    Ok(())
+}
+
 fn defaults_gate(root: &Path, gate: Gate) -> Result<(), String> {
     let recorded = std::fs::read_to_string(root.join(FORMATS))
         .map_err(|error| format!("formats: {FORMATS}: {error}"))?;
@@ -729,17 +781,21 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     };
     log_sim::mutate(mutation.rule());
     durability_sim::mutate(mutation.durability());
+    claude_sim::mutate(mutation.claude());
     let root = tidy::workspace_root();
     let checked = refusals()
         .and_then(|()| opt_ins())
         .and_then(|()| row_tail())
+        .and_then(|()| claude_state(&root))
         .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
-        .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest));
+        .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest))
+        .and_then(|digest| sealhead::sealed_head(seed, &mut rng, &mut stats).map(|()| digest));
     log_sim::mutate(Rule::None);
     durability_sim::mutate(durability_sim::Mutation::None);
+    claude_sim::mutate(claude_sim::Mutation::None);
     let (digest, wrong) = match checked {
         Ok(digest) => (fnv(digest, &seed.to_le_bytes()), None),
         Err(wrong) => (0, Some(wrong)),
@@ -1223,10 +1279,12 @@ async fn forged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
 async fn response_parts(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
     let released = rng.chance(RESPONDED_PPM);
     log_sim::release_response_parts(released);
+    log_sim::release_written_ahead(released);
     let mut checked = responded(rng, stats, released).await;
     if released && checked.is_ok() {
         checked = forged(rng, stats).await;
     }
+    log_sim::release_written_ahead(false);
     log_sim::release_response_parts(false);
     checked
 }

@@ -12,18 +12,31 @@ pub struct FileFinder {
     normalized: Vec<(String, usize)>,
     matches: Vec<usize>,
     selected: usize,
+    listing: bool,
 }
 
 impl FileFinder {
     #[must_use]
-    pub fn new(mut files: Vec<String>) -> Self {
+    pub fn new(files: Vec<String>) -> Self {
+        let mut entries = files
+            .iter()
+            .flat_map(|path| {
+                path.match_indices('/')
+                    .map(|(index, _)| path[..=index].to_owned())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        entries.extend(files);
+        let mut files = entries.into_iter().collect::<Vec<_>>();
         files.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
         let mut finder = Self {
             normalized: files
                 .iter()
                 .map(|path| {
                     let normalized = path.to_lowercase();
-                    let name_start = normalized.rfind('/').map_or(0, |index| index + 1);
+                    let name_start = normalized
+                        .trim_end_matches('/')
+                        .rfind('/')
+                        .map_or(0, |index| index + 1);
                     (normalized, name_start)
                 })
                 .collect(),
@@ -93,9 +106,13 @@ impl FileFinder {
             self.matches.clear();
             self.matches.extend(0..self.normalized.len());
             self.selected = 0;
+            self.listing = false;
             return;
         }
-        if !narrowed {
+        if self.list_folder(query) {
+            return;
+        }
+        if !narrowed || std::mem::take(&mut self.listing) {
             self.matches.clear();
             self.matches.extend(0..self.normalized.len());
         }
@@ -114,6 +131,30 @@ impl FileFinder {
         self.selected = 0;
     }
 
+    fn list_folder(&mut self, query: &str) -> bool {
+        if !query.ends_with('/') {
+            return false;
+        }
+        let mut children = (0..self.normalized.len())
+            .filter(|index| {
+                self.normalized[*index]
+                    .0
+                    .strip_prefix(query)
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && !rest.trim_end_matches('/').contains('/')
+                    })
+            })
+            .collect::<Vec<_>>();
+        if children.is_empty() {
+            return false;
+        }
+        children.sort_by_key(|index| !self.files[*index].ends_with('/'));
+        self.matches = children;
+        self.selected = 0;
+        self.listing = true;
+        true
+    }
+
     #[must_use]
     pub fn lines(&self, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let offset = (self.selected + 1).saturating_sub(rows);
@@ -125,9 +166,18 @@ impl FileFinder {
             .take(rows)
             .map(|(position, index)| {
                 let path = &self.files[*index];
-                let (directory, name) = path
+                let folder = path.strip_suffix('/');
+                let (directory, name) = folder
+                    .unwrap_or(path)
                     .rsplit_once('/')
-                    .map_or(("", path.as_str()), |(directory, name)| (directory, name));
+                    .map_or(("", folder.unwrap_or(path)), |(directory, name)| {
+                        (directory, name)
+                    });
+                let name = if folder.is_some() {
+                    format!("{name}/")
+                } else {
+                    name.to_owned()
+                };
                 let selected = position == self.selected;
                 let marker = if selected { "› " } else { "  " };
                 let mut name_style = Style::default().fg(theme.text());
@@ -136,7 +186,7 @@ impl FileFinder {
                 }
                 let mut spans = vec![
                     Span::styled(marker, Style::default().fg(theme.accent())),
-                    Span::styled(name.to_owned(), name_style),
+                    Span::styled(name, name_style),
                 ];
                 if !directory.is_empty() {
                     spans.push(Span::styled(

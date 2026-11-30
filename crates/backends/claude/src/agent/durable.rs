@@ -1730,7 +1730,7 @@ impl Detached {
     }
 
     fn code_calls_bytes(&self) -> Option<u64> {
-        if !crate::sim::formats_released()
+        if !crate::formats::writes(crate::formats::CODE_CALL_PAGES)
             || (self.code_calls.is_empty() && self.code_call_pages.is_none())
         {
             return None;
@@ -1956,6 +1956,14 @@ struct TemplatePrompt<'a> {
 }
 
 const BODY_READS_IN_BUDGET: u64 = 4;
+const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
+
+fn read_cost(bytes: u64) -> u64 {
+    if crate::sim::mutated(crate::sim::Mutation::RecordReadUnreserved) {
+        return 0;
+    }
+    bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE)
+}
 
 pub(super) struct StoredRecords {
     policy: Arc<dyn ClaudeExecutionPolicy>,
@@ -1981,6 +1989,7 @@ impl crate::RecordSource for StoredRecords {
             .bytes_max()
             .expect("stored records read under a bounded budget")
             / BODY_READS_IN_BUDGET
+            / read_cost(1).max(1)
     }
 
     fn read(
@@ -1993,6 +2002,11 @@ impl crate::RecordSource for StoredRecords {
     > {
         Box::pin(async move {
             let wanted = keys.len();
+            let reading = self
+                .budget
+                .reserve(read_cost(bytes))
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
             let loaded = self
                 .policy
                 .load_records(
@@ -2012,10 +2026,8 @@ impl crate::RecordSource for StoredRecords {
                 wanted,
                 "a record read returns every key it was given"
             );
-            let hold = self
-                .budget
-                .try_reserve(bytes)
-                .unwrap_or_else(|| self.budget.empty());
+            let mut hold = reading;
+            hold.shrink(bytes.min(hold.bytes()));
             Ok(crate::RecordBatch {
                 records,
                 hold: Box::new(hold),
