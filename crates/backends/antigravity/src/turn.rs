@@ -491,6 +491,7 @@ impl Inner {
             &[],
             usize::MAX,
         )
+        .with_root_session_id(Some(self.config.lineage.root_session_id.as_str()))
         .with_turn_id(Some(&turn.id))
         .with_instruction_revision(revision)
         .with_host_context(host_context)
@@ -668,11 +669,14 @@ impl Inner {
             if called || !turn.steers.get().is_empty() {
                 continue;
             }
+            let releases = self.config.host_reinvokes_root
+                && self.config.lineage.origin != nanocode_agent_core::Origin::Subagent;
+            let waits = |pending: &crate::nanotools::Notices| pending.busy && !releases;
             let mut pending = self.config.nano.notices(false).await;
-            if pending.notices.is_empty() && !pending.busy {
+            if pending.notices.is_empty() && !waits(&pending) {
                 return Ok(());
             }
-            while pending.notices.is_empty() && pending.busy && turn.steers.get().is_empty() {
+            while pending.notices.is_empty() && waits(&pending) && turn.steers.get().is_empty() {
                 pending = self.config.nano.notices(true).await;
             }
             self.finish_execution(state);
