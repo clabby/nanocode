@@ -15,11 +15,16 @@ use nanocode_durability_core::{
     StoredFact, TurnStatus, VALUE_INLINE_BYTES, referenced,
 };
 use nanocode_sync::FutureExt;
-use nanocode_turnlog::{LogHost, MemoryLog, Phase, Point, Record, TurnLog, Writing};
+use nanocode_turnlog::{
+    APPEND_BYTES_MAX, LogHost, MemoryLog, Phase, Point, Record, TurnLog, Writing,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
-use crate::rng::{FNV_OFFSET, Rng, fnv};
+use crate::{
+    aheadfaults::{AheadFaults, Fault},
+    rng::{FNV_OFFSET, Rng, fnv},
+};
 
 const SCOPE: &str = "facts";
 const LEGACY_STATE: &str = "session";
@@ -42,6 +47,10 @@ const FINISH_PPM: u64 = 400_000;
 const SNAPSHOT_ROWS_MIN: u64 = 2;
 const SNAPSHOT_ROWS_MAX: u64 = 8;
 const RETAIN_MAX: u64 = 3;
+const AHEAD_PPM: u64 = 500_000;
+const BIG_PPM: u64 = 250_000;
+const FAULT_PPM: u64 = 100_000;
+const LANDED_PPM: u64 = 500_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -56,10 +65,12 @@ pub enum FactsMutation {
     FactsResident,
     BlobsResident,
     ArchiveKeepsHead,
+    AheadInline,
+    AheadUnskipped,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -69,6 +80,8 @@ impl FactsMutation {
         Self::FactsResident,
         Self::BlobsResident,
         Self::ArchiveKeepsHead,
+        Self::AheadInline,
+        Self::AheadUnskipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -83,6 +96,8 @@ impl FactsMutation {
             Self::FactsResident => "facts_resident",
             Self::BlobsResident => "blobs_resident",
             Self::ArchiveKeepsHead => "archive_keeps_head",
+            Self::AheadInline => "ahead_inline",
+            Self::AheadUnskipped => "ahead_unskipped",
         }
     }
 
@@ -244,11 +259,21 @@ struct FactsStats {
     stale: u64,
     imported: u64,
     archives: u64,
+    big: u64,
+    faults: u64,
+    appended_max: u64,
+}
+
+struct Ahead {
+    released: bool,
+    big: bool,
+    faults: Arc<AheadFaults>,
 }
 
 struct World {
     rng: Rng,
     host: Arc<MemoryLog>,
+    ahead: Ahead,
     log: TurnLog,
     folded: Option<Folded<Chat>>,
     durable: Durable,
@@ -330,7 +355,7 @@ pub fn blob<'a>(
         .ok_or(FoldError::MissingBlob { digest: *digest })
 }
 
-fn open(host: &Arc<MemoryLog>, shape: Shape) -> Result<TurnLog, String> {
+fn open(host: &Arc<AheadFaults>, shape: Shape) -> Result<TurnLog, String> {
     let host: Arc<dyn LogHost> = host.clone();
     ready(nanocode_turnlog::sim::open(host, SCOPE))
         .map(|log| {
@@ -340,7 +365,7 @@ fn open(host: &Arc<MemoryLog>, shape: Shape) -> Result<TurnLog, String> {
         .map_err(|error| format!("open the log: {error}"))
 }
 
-fn legacy_log(rng: &mut Rng, host: &Arc<MemoryLog>, shape: Shape) -> Result<Vec<String>, String> {
+fn legacy_log(rng: &mut Rng, host: &Arc<AheadFaults>, shape: Shape) -> Result<Vec<String>, String> {
     let log = open(host, shape)?;
     let mut messages = Vec::new();
     for revision in 1..=rng.range(1, LEGACY_CHECKPOINTS_MAX) {
@@ -370,15 +395,26 @@ impl World {
                 .expect("a row count fits"),
             retain: usize::try_from(rng.range(1, RETAIN_MAX)).expect("a turn count fits"),
         };
+        let faults = Arc::new(AheadFaults::new(Arc::clone(&host)));
         let legacy = if rng.chance(LEGACY_PPM) {
-            Some(legacy_log(&mut rng, &host, shape)?)
+            Some(legacy_log(&mut rng, &faults, shape)?)
         } else {
             None
         };
-        let log = open(&host, shape)?;
+        let log = open(&faults, shape)?;
+        let mut drawn = Rng::derive(seed, "facts-ahead");
+        let forced = mutated(FactsMutation::AheadInline) || mutated(FactsMutation::AheadUnskipped);
+        let released = forced || drawn.chance(AHEAD_PPM);
+        let big = released && (mutated(FactsMutation::AheadInline) || drawn.chance(BIG_PPM));
+        nanocode_turnlog::sim::release_written_ahead(released);
         let mut world = Self {
             rng,
             host,
+            ahead: Ahead {
+                released,
+                big,
+                faults,
+            },
             log,
             folded: Some(Folded::default()),
             durable: Durable::default(),
@@ -438,14 +474,29 @@ impl World {
             self.reopen()?;
             return Ok(None);
         }
+        let before = self.arm();
+        let faults = Arc::clone(&self.ahead.faults);
         writing(&self.log, move |writing| {
             writing.retire_finished();
-            ready(writing.commit(point)).map_err(|error| format!("commit the log: {error}"))
+            match ready(writing.commit(point)) {
+                Err(error) if faults.injected() == before => {
+                    Err(format!("commit the log: {error}"))
+                }
+                Err(_) => ready(writing.commit(point))
+                    .map_err(|error| format!("retry a commit after its append failed: {error}")),
+                Ok(seq) => Ok(seq),
+            }
         })?;
+        self.ahead.faults.disarm();
+        let faulted = self.ahead.faults.injected() > before;
         self.check_sealed(unsealed)?;
         self.durable = Durable::of(&folded)?;
         self.digest = fnv(self.digest, self.durable.request.as_slice());
         self.folded = Some(folded);
+        if faulted {
+            self.stats.faults += 1;
+            self.reopen()?;
+        }
         Ok(Some(seq))
     }
 
@@ -492,7 +543,7 @@ impl World {
     fn reopen(&mut self) -> Result<(), String> {
         self.snapshots = 0;
         self.folded = None;
-        self.log = open(&self.host, self.shape)?;
+        self.log = open(&self.ahead.faults, self.shape)?;
         let legacy = self.legacy.is_some();
         let turns = self.finished.keys().cloned().collect::<Vec<_>>();
         let reopened = writing(&self.log, move |writing| {
@@ -643,6 +694,19 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    fn arm(&mut self) -> u64 {
+        if self.ahead.released
+            && (mutated(FactsMutation::AheadUnskipped) || self.rng.chance(FAULT_PPM))
+        {
+            self.ahead.faults.arm(if self.rng.chance(LANDED_PPM) {
+                Fault::Landed
+            } else {
+                Fault::Dropped
+            });
+        }
+        self.ahead.faults.injected()
     }
 
     fn dispatch(&mut self, call: &str) {
@@ -839,12 +903,31 @@ impl World {
 
 fn run(seed: u64, verbose: bool) -> Result<u64, String> {
     APPLIED.with(|applied| applied.set(0));
+    let _ = nanocode_turnlog::sim::appended_max();
     let mut world = World::new(seed)?;
     let ops = world.rng.range(OPS_MIN, OPS_MAX);
     for _ in 0..ops {
         world.step()?;
     }
     world.crash()?;
+    world.stats.appended_max = nanocode_turnlog::sim::appended_max();
+    if world.ahead.released {
+        let ahead = crate::factsahead::run(crate::factsahead::Phase {
+            rng: &mut world.rng,
+            faults: &world.ahead.faults,
+            big: world.ahead.big,
+            always_fault: mutated(FactsMutation::AheadUnskipped),
+        })?;
+        world.stats.big += ahead.big;
+        world.stats.faults += ahead.faults;
+        world.stats.appended_max = world.stats.appended_max.max(ahead.appended_max);
+    }
+    if world.ahead.released && world.stats.appended_max > APPEND_BYTES_MAX as u64 {
+        return Err(format!(
+            "a host append wrote {} bytes, past the {APPEND_BYTES_MAX} one append may hold",
+            world.stats.appended_max
+        ));
+    }
     world.stats.written = world.host.writes().bytes;
     world.stats.resident = ready(world.log.read(|fold| fold.facts().count() as u64));
     if verbose {
@@ -868,9 +951,16 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         FactsMutation::ArchiveKeepsHead => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::ArchiveKeepsHead);
         }
+        FactsMutation::AheadInline => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadInline);
+        }
+        FactsMutation::AheadUnskipped => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadUnskipped);
+        }
         _ => {}
     }
     let outcome = std::panic::catch_unwind(|| run(seed, verbose));
+    nanocode_turnlog::sim::release_written_ahead(false);
     nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::None);
     MUTATION.store(FactsMutation::None as u8, Ordering::SeqCst);
     outcome.unwrap_or_else(|panic| {

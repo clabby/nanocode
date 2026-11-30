@@ -86,6 +86,11 @@ pub enum Mutation {
     IndexRunsUnmerged,
     IndexRunsWhole,
     IndexRunsOldestWins,
+    SnapshotCostIgnored,
+    ReadRowsHeld,
+    PlainsUnshared,
+    AheadInline,
+    AheadUnskipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -100,6 +105,8 @@ thread_local! {
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -297,6 +304,29 @@ pub fn release_model_out_refs(released: bool) {
     );
 }
 
+pub fn release_written_ahead(released: bool) {
+    AHEAD.set(released);
+    assert_eq!(
+        AHEAD.get(),
+        released,
+        "a seed's thread holds the rows written ahead it released"
+    );
+}
+
+#[must_use]
+pub fn appended_max() -> u64 {
+    APPENDED_MAX.replace(0)
+}
+
+pub(crate) fn appended(bytes: usize) {
+    let bytes = bytes as u64;
+    APPENDED_MAX.set(APPENDED_MAX.get().max(bytes));
+    assert!(
+        APPENDED_MAX.get() >= bytes,
+        "the largest append covers this one"
+    );
+}
+
 pub fn release_response_parts(released: bool) {
     RESPONDING.set(released);
     assert_eq!(
@@ -330,6 +360,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::ResponseParts => RESPONDING.get(),
         crate::Layout::ModelOutRefs => REFERRING.get(),
         crate::Layout::IndexRuns => RUNNING.get(),
+        crate::Layout::WrittenAhead => AHEAD.get(),
     }
 }
 

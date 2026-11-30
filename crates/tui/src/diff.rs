@@ -334,21 +334,27 @@ fn render_file(
     syntax_theme: &SyntaxTheme,
 ) {
     let (additions, deletions) = change_counts(file.hunks.iter().flat_map(|hunk| &hunk.lines));
-    let label = format!("{} · +{additions} −{deletions}", file.path);
+    let counts = format!(" · +{additions} −{deletions}");
 
     let line_number_width = line_number_width(file);
     let body_overhead = line_number_width.saturating_mul(2).saturating_add(9);
     if width <= body_overhead {
+        let label = keep_tail(&file.path, &counts, width, Clip::Start);
         render_narrow_file(rendered, &label, file, width, theme);
         return;
     }
 
+    let label = keep_tail(&file.path, &counts, width.saturating_sub(5), Clip::Start);
     rendered.push(component_header(&label, width, theme));
     let assets = super::highlight::assets();
     let syntax = super::highlight::syntax_for_path(&assets.syntaxes, &file.path);
     let code_width = width.saturating_sub(body_overhead).max(1);
     for hunk in &file.hunks {
-        rendered.push(hunk_divider(&hunk_label(hunk), width, theme));
+        rendered.push(hunk_divider(
+            &hunk_label(hunk, width.saturating_sub(5)),
+            width,
+            theme,
+        ));
         let mut old_highlighter = HighlightLines::new(syntax, syntax_theme);
         let mut new_highlighter = HighlightLines::new(syntax, syntax_theme);
         for line in &hunk.lines {
@@ -414,7 +420,7 @@ fn render_narrow_file(
     let code_width = width.saturating_sub(1);
     for hunk in &file.hunks {
         rendered.push(Line::from(Span::styled(
-            truncate_graphemes(&hunk_label(hunk), width),
+            hunk_label(hunk, width),
             Style::default().fg(theme.muted()),
         )));
         for line in &hunk.lines {
@@ -443,7 +449,7 @@ fn render_narrow_file(
     }
 }
 
-fn hunk_label(hunk: &Hunk) -> String {
+fn hunk_label(hunk: &Hunk, width: u16) -> String {
     let (additions, deletions) = change_counts(hunk.lines.iter());
     let heading = if hunk.heading.is_empty() {
         "changes"
@@ -455,7 +461,34 @@ fn hunk_label(hunk: &Hunk) -> String {
     } else {
         ""
     };
-    format!("{heading}{positions} · +{additions} −{deletions}")
+    keep_tail(
+        &format!("{heading}{positions}"),
+        &format!(" · +{additions} −{deletions}"),
+        width,
+        Clip::End,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Clip {
+    Start,
+    End,
+}
+
+fn keep_tail(head: &str, tail: &str, width: u16, clip: Clip) -> String {
+    let width = usize::from(width);
+    let tail_width = unicode::width(tail);
+    if unicode::width(head) + tail_width <= width {
+        return format!("{head}{tail}");
+    }
+    let Some(room) = width.checked_sub(tail_width) else {
+        return truncate_graphemes(&format!("{head}{tail}"), u16::try_from(width).unwrap_or(u16::MAX));
+    };
+    let head = match clip {
+        Clip::End => unicode::ellipsize(head, room),
+        Clip::Start => unicode::ellipsize_start(head, room),
+    };
+    format!("{head}{tail}")
 }
 
 fn change_counts<'a>(lines: impl Iterator<Item = &'a DiffLine>) -> (usize, usize) {

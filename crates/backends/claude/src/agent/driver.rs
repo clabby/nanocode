@@ -103,7 +103,9 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
     }
     let resolution = crate::prompt::ImageResolution::of(&state.model());
     let Some(policy) = state.policy.clone() else {
-        if request.request_id.is_some() {
+        if request.request_id.is_some()
+            && crate::sim::mutated(crate::sim::Mutation::IdentifiedRefused)
+        {
             return Err(unsupported(
                 "Claude request_id requires an attached durability policy",
             ));

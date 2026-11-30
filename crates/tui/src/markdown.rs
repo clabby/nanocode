@@ -4,8 +4,19 @@ use crate::ui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use crate::{format::sanitize_terminal_text, theme::Theme, unicode};
+use crate::{
+    format::{escape_terminal_controls, sanitize_terminal_text},
+    theme::Theme,
+    unicode,
+};
 use std::{borrow::Cow, ops::Range, sync::Arc};
+
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_SMART_PUNCTUATION)
+    .union(Options::ENABLE_GFM);
 
 pub struct Layout {
     pub lines: Vec<Line<'static>>,
@@ -121,6 +132,7 @@ pub(crate) enum Continuation {
     Item {
         next: Option<u64>,
         loose: bool,
+        digits: usize,
     },
     Text,
 }
@@ -196,22 +208,19 @@ fn render_lines(
     if width == 0 {
         return skipped(true);
     }
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_SMART_PUNCTUATION
-        | Options::ENABLE_GFM;
     let mut renderer = Renderer::new(text, width, theme, highlights);
     renderer.block = blocks;
     renderer.continued = start > 0;
     renderer.breaks = breaks;
+    if let Continuation::Item { digits, .. } = continuation {
+        renderer.carried = digits;
+    }
     let mut depth = 0_usize;
     let mut boundary = None;
     let mut trailing = None;
     let mut opened = 0_usize;
     let mut observed = None;
-    let mut events = Parser::new_ext(text, options).into_offset_iter();
+    let mut events = Parser::new_ext(text, OPTIONS).into_offset_iter();
     while let Some((event, range)) = events.next() {
         let (lines, blocks) = (renderer.lines.len(), renderer.block);
         let at = range.start;
@@ -337,7 +346,7 @@ fn render_lines(
     let resumed = match continuation {
         Continuation::Block => true,
         Continuation::Item { loose, .. } => {
-            opened > 0 && observed.is_none_or(|observed| observed == loose)
+            opened > 0 && !renderer.widened && observed.is_none_or(|observed| observed == loose)
         }
         Continuation::Text => opened > 0,
     };
@@ -359,7 +368,11 @@ fn render_lines(
                 let (checkpoint, next, _) = items.starts[index];
                 let settled = !loose || items.starts.get(index + 1).is_some_and(|(_, _, gap)| *gap);
                 checkpoint.filter(|_| settled).map(|checkpoint| Checkpoint {
-                    continuation: Continuation::Item { next, loose },
+                    continuation: Continuation::Item {
+                        next,
+                        loose,
+                        digits: renderer.digits,
+                    },
                     ..checkpoint
                 })
             })
@@ -475,7 +488,7 @@ pub(crate) fn wrap_plain_rows<T>(
 }
 
 pub fn sanitize(text: &str) -> String {
-    sanitize_terminal_text(text).into_owned()
+    escape_terminal_controls(text).into_owned()
 }
 
 struct Renderer<'a> {
@@ -501,6 +514,10 @@ struct Renderer<'a> {
     anchor: bool,
     cut: Option<Cut>,
     group: Option<(usize, usize)>,
+    hang: Option<usize>,
+    digits: usize,
+    carried: usize,
+    widened: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -513,6 +530,7 @@ struct Cut {
 
 struct ListState {
     next: Option<u64>,
+    digits: usize,
 }
 
 struct LinkState {
@@ -556,6 +574,10 @@ impl<'a> Renderer<'a> {
             anchor: false,
             cut: None,
             group: None,
+            hang: None,
+            digits: 0,
+            carried: 0,
+            widened: false,
         }
     }
 
@@ -616,7 +638,21 @@ impl<'a> Renderer<'a> {
                 self.quote_depth = self.quote_depth.saturating_add(1);
                 self.push_style(Style::default().fg(self.theme.muted()));
             }
-            Tag::List(start) => self.lists.push(ListState { next: start }),
+            Tag::List(start) => {
+                let mut digits = 0;
+                if let Some(start) = start.filter(|_| self.lists.is_empty()) {
+                    let last = start.saturating_add(self.items().saturating_sub(1));
+                    let needed = last.to_string().len();
+                    let carried = std::mem::take(&mut self.carried);
+                    self.widened |= carried > 0 && needed > carried;
+                    digits = needed.max(carried);
+                    self.digits = digits;
+                }
+                self.lists.push(ListState {
+                    next: start,
+                    digits,
+                });
+            }
             Tag::Item => {
                 self.flush();
                 self.ensure_quote_prefix();
@@ -626,7 +662,7 @@ impl<'a> Renderer<'a> {
                     || "• ".to_owned(),
                     |list| match &mut list.next {
                         Some(next) => {
-                            let marker = format!("{next}. ");
+                            let marker = format!("{next:>digits$}. ", digits = list.digits);
                             *next = next.saturating_add(1);
                             marker
                         }
@@ -637,6 +673,7 @@ impl<'a> Renderer<'a> {
                     marker,
                     Style::default().fg(self.theme.accent()),
                 ));
+                self.hang = Some(self.current.len());
             }
             Tag::Emphasis => self.push_style(Style::default().add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.push_style(Style::default().add_modifier(Modifier::BOLD)),
@@ -1004,6 +1041,20 @@ impl<'a> Renderer<'a> {
         self.blank();
     }
 
+    fn items(&self) -> u64 {
+        let mut depth = 0_usize;
+        let mut items = 0_u64;
+        for event in Parser::new_ext(&self.markdown[self.range.clone()], OPTIONS) {
+            match event {
+                Event::Start(Tag::List(_)) => depth += 1,
+                Event::End(TagEnd::List(_)) => depth = depth.saturating_sub(1),
+                Event::Start(Tag::Item) if depth == 1 => items += 1,
+                _ => {}
+            }
+        }
+        items
+    }
+
     fn ensure_prefix(&mut self) {
         if !self.current.is_empty() {
             return;
@@ -1104,9 +1155,24 @@ impl<'a> Renderer<'a> {
             .iter()
             .filter_map(|tagged| tagged.source.clone())
             .reduce(|left, right| left.start.min(right.start)..left.end.max(right.end));
-        let rows = wrap_tagged_spans(&self.current, self.width, true);
+        let hang = self
+            .hang
+            .take()
+            .filter(|&count| count < self.current.len())
+            .unwrap_or(0);
+        let lead = self.current[..hang]
+            .iter()
+            .map(|tagged| tagged.span.clone())
+            .collect::<Vec<_>>();
+        let indent = lead.iter().map(Span::width).sum::<usize>();
+        let (hang, lead, indent) = match u16::try_from(indent) {
+            Ok(indent) if indent < self.width => (hang, lead, indent),
+            _ => (0, Vec::new(), 0),
+        };
+        let content = &self.current[hang..];
+        let rows = wrap_tagged_spans(content, self.width - indent, true);
         if let Some(source) = &source
-            && let Some((row, bytes)) = cut(&self.current, &rows)
+            && let Some((row, bytes)) = cut(content, &rows)
         {
             self.cut = Some(Cut {
                 line: first_line + row,
@@ -1117,13 +1183,23 @@ impl<'a> Renderer<'a> {
         }
         self.group
             .get_or_insert((rows.len(), source.as_ref().map_or(0, |source| source.end)));
+        let blank = Span::raw(" ".repeat(usize::from(indent)));
         for (offset, (line, links, _)) in rows.into_iter().enumerate() {
-            self.push_line(line, source.clone());
-            self.rendered_links.extend(
-                links
-                    .into_iter()
-                    .map(|link| (first_line.saturating_add(offset), link)),
-            );
+            let mut spans = if offset == 0 {
+                lead.clone()
+            } else if indent > 0 {
+                vec![blank.clone()]
+            } else {
+                Vec::new()
+            };
+            spans.extend(line.spans);
+            self.push_line(Line::from(spans).style(line.style), source.clone());
+            self.rendered_links
+                .extend(links.into_iter().map(|mut link| {
+                    link.start = link.start.saturating_add(indent);
+                    link.end = link.end.saturating_add(indent);
+                    (first_line.saturating_add(offset), link)
+                }));
         }
         self.current.clear();
     }
@@ -1698,7 +1774,7 @@ fn render_table(
             .iter()
             .enumerate()
             .map(|(column, &cell_width)| {
-                hard_wrap(row.get(column).map_or("", String::as_str), cell_width)
+                wrap_cell(row.get(column).map_or("", String::as_str), cell_width)
             })
             .collect::<Vec<_>>();
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
@@ -1727,6 +1803,24 @@ fn render_table(
         }
     }
     lines.push(table_rule('╰', '┴', '╯', &widths, theme));
+    lines
+}
+
+fn wrap_cell(text: &str, width: u16) -> Vec<String> {
+    let lines = wrap_spans(&[Span::raw(text.to_owned())], width, true)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return vec![String::new()];
+    }
     lines
 }
 

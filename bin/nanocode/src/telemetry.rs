@@ -11,12 +11,14 @@ pub fn input_span(event: &Event) -> Span {
         Event::Key(key) => match key.code {
             KeyCode::Char(character) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 match character {
-                    'c' => "clear_or_quit",
-                    'z' => "restore_draft",
-                    'd' => "model_picker",
+                    'c' => "clear_stop_or_exit",
+                    'z' => "suspend",
+                    'd' => "delete_or_exit",
+                    'p' => "model_picker",
                     's' => "thinking_dial",
-                    'o' => "display_mode",
-                    't' => "agent_tree",
+                    'o' => "full_detail",
+                    't' => "cycle_thinking",
+                    'x' => "agent_list",
                     'r' => "recent_prompts",
                     'g' => "external_editor",
                     'l' => "redraw",

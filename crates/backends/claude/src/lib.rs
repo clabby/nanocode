@@ -34,6 +34,7 @@ pub use agent::{
 };
 
 pub mod durability;
+pub mod formats;
 #[doc(hidden)]
 pub mod session;
 #[doc(hidden)]

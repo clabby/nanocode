@@ -20,22 +20,48 @@ pub fn normalize_line_endings(text: &str) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Controls {
+    Strip,
+    Show,
+}
+
 pub fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, '\n', "    ")
+    sanitize_terminal_text_with_break(text, '\n', "    ", Controls::Strip)
 }
 
 pub fn sanitize_terminal_text_inline(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, ' ', "    ")
+    sanitize_terminal_text_with_break(text, ' ', "    ", Controls::Strip)
 }
 
 pub fn strip_terminal_controls(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, '\n', "\t")
+    sanitize_terminal_text_with_break(text, '\n', "\t", Controls::Strip)
+}
+
+pub fn escape_terminal_controls(text: &str) -> Cow<'_, str> {
+    sanitize_terminal_text_with_break(text, '\n', "    ", Controls::Show)
+}
+
+pub fn escape_terminal_controls_inline(text: &str) -> Cow<'_, str> {
+    sanitize_terminal_text_with_break(text, ' ', "    ", Controls::Show)
+}
+
+fn push_escape(sanitized: &mut String, character: char) {
+    use std::fmt::Write as _;
+    let code = u32::from(character);
+    let written = if code < 0x80 {
+        write!(sanitized, "\\x{code:02x}")
+    } else {
+        write!(sanitized, "\\u{{{code:x}}}")
+    };
+    assert!(written.is_ok());
 }
 
 fn sanitize_terminal_text_with_break<'a>(
     text: &'a str,
     line_break: char,
     tab: &str,
+    controls: Controls,
 ) -> Cow<'a, str> {
     let mut offset = 0;
     while offset < text.len() {
@@ -63,6 +89,13 @@ fn sanitize_terminal_text_with_break<'a>(
             break;
         };
         match character {
+            character
+                if controls == Controls::Show
+                    && character.is_control()
+                    && !matches!(character, '\r' | '\n' | '\t') =>
+            {
+                push_escape(&mut sanitized, character);
+            }
             '\u{1b}' => skip_escape(&mut characters),
             '\u{9b}' => skip_control_sequence(&mut characters),
             '\r' => {

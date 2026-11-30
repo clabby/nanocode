@@ -19,8 +19,8 @@ use crate::{
     beautify::beautify,
     diff,
     format::{
-        format_duration, sanitize_terminal_text, sanitize_terminal_text_inline,
-        strip_terminal_controls,
+        escape_terminal_controls, escape_terminal_controls_inline, format_duration,
+        sanitize_terminal_text, strip_terminal_controls,
     },
     highlight, markdown,
     spinner::{SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
@@ -97,6 +97,8 @@ pub struct ToolCell {
     pub exit_code: Option<i64>,
     pub details: Vec<String>,
     pub children: Vec<Self>,
+    pub files: Vec<String>,
+    pub output_preview: bool,
 }
 
 impl ToolCell {
@@ -119,6 +121,8 @@ impl ToolCell {
             exit_code: None,
             details: Vec::new(),
             children: Vec::new(),
+            files: Vec::new(),
+            output_preview: true,
         }
     }
 
@@ -188,6 +192,7 @@ struct Cell {
     kind: CellKind,
     revision: u64,
     appended: bool,
+    detail: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,6 +202,8 @@ struct CacheKey {
     mode: DisplayMode,
     reasoning: bool,
     quiet: bool,
+    joined: bool,
+    run: u64,
 }
 
 struct Layout {
@@ -439,11 +446,20 @@ impl Transcript {
     }
 
     pub fn push(&mut self, kind: CellKind) -> usize {
+        self.push_cell(kind, false)
+    }
+
+    pub fn push_detail(&mut self, text: String) -> usize {
+        self.push_cell(CellKind::Notice(NoticeLevel::Info, text), true)
+    }
+
+    fn push_cell(&mut self, kind: CellKind, detail: bool) -> usize {
         self.revision += 1;
         self.cells.push(Cell {
             kind,
             revision: self.revision,
             appended: false,
+            detail,
         });
         self.cache.push(None);
         self.last_total = None;
@@ -781,13 +797,57 @@ impl Transcript {
     }
 
     fn key(&self, index: usize, width: u16) -> CacheKey {
+        let joined = self.joined(index);
+        let run = if joined {
+            0
+        } else {
+            (self.run_start(index)..index)
+                .map(|member| self.cells[member].revision)
+                .max()
+                .unwrap_or(0)
+        };
         CacheKey {
             width,
             revision: self.cells[index].revision,
             mode: self.mode,
             reasoning: self.reasoning,
             quiet: self.quiet,
+            joined,
+            run,
         }
+    }
+
+    fn hidden(&self, index: usize) -> bool {
+        self.mode == DisplayMode::Collapsed && self.cells[index].detail
+    }
+
+    fn shown_after(&self, index: usize) -> Option<usize> {
+        (index + 1..self.cells.len()).find(|&next| !self.hidden(next))
+    }
+
+    fn shown_before(&self, index: usize) -> Option<usize> {
+        (0..index).rev().find(|&previous| !self.hidden(previous))
+    }
+
+    fn joined(&self, index: usize) -> bool {
+        self.mode == DisplayMode::Collapsed
+            && !self.hidden(index)
+            && self
+                .shown_after(index)
+                .is_some_and(|next| joins(&self.cells[index].kind, &self.cells[next].kind))
+    }
+
+    fn run_start(&self, index: usize) -> usize {
+        if self.mode != DisplayMode::Collapsed || self.hidden(index) {
+            return index;
+        }
+        let mut start = index;
+        while let Some(previous) = self.shown_before(start)
+            && joins(&self.cells[previous].kind, &self.cells[start].kind)
+        {
+            start = previous;
+        }
+        start
     }
 
     fn rows(&mut self, index: usize, width: u16, theme: &Theme) -> usize {
@@ -850,6 +910,18 @@ impl Transcript {
             cached,
             used: Vec::new(),
         };
+        let start = if key.joined {
+            index
+        } else {
+            self.run_start(index)
+        };
+        let run = self.cells[start..=index]
+            .iter()
+            .filter_map(|member| match &member.kind {
+                CellKind::Tool(tool) if start < index => Some(tool),
+                _ => None,
+            })
+            .collect();
         let context = RenderContext {
             width,
             theme,
@@ -858,21 +930,27 @@ impl Transcript {
             quiet: self.quiet && self.mode == DisplayMode::Collapsed,
             preview: self.policy.collapsed_preview_lines,
             diff_preview: self.policy.collapsed_diff_lines,
+            run,
         };
+        let before = self.shown_before(start);
         let tight = context.quiet
             && is_step(&cell.kind)
-            && index
-                .checked_sub(1)
-                .and_then(|previous| self.cells.get(previous))
-                .is_some_and(|previous| is_step(&previous.kind));
+            && before.is_some_and(|previous| is_step(&self.cells[previous].kind));
+        let hidden = self.hidden(index);
         let (rows, stable) = context
             .stream(&cell.kind, index, stable, &mut highlights)
             .unwrap_or_else(|| {
                 let mut out = Output::default();
-                if index > 0 && !tight {
-                    out.push(Line::default(), None);
+                match (&cell.kind, cell.detail) {
+                    _ if key.joined || hidden => {}
+                    (CellKind::Notice(_, text), true) => context.detail(text, &mut out),
+                    (kind, _) => {
+                        if before.is_some() && !tight {
+                            out.push(Line::default(), None);
+                        }
+                        context.render(kind, &mut out, &mut formatted);
+                    }
                 }
-                context.render(&cell.kind, &mut out, &mut formatted);
                 let rows = Rows {
                     head: Rc::default(),
                     spinners: spinners(&out.lines, 0).collect(),
@@ -1321,6 +1399,7 @@ struct RenderContext<'a> {
     quiet: bool,
     preview: usize,
     diff_preview: usize,
+    run: Vec<&'a ToolCell>,
 }
 
 impl RenderContext<'_> {
@@ -1402,7 +1481,7 @@ impl RenderContext<'_> {
                     Some(end) => {
                         let lines = memchr::memchr_iter(b'\n', &tail.as_bytes()[..end]).count() + 1;
                         let mut rows = plain_from(
-                            &tail[..end],
+                            &escape_terminal_controls(&tail[..end]),
                             width,
                             style,
                             false,
@@ -1417,7 +1496,7 @@ impl RenderContext<'_> {
                             group: None,
                         };
                         rows.extend(plain_from(
-                            &tail[end + 1..],
+                            &escape_terminal_controls(&tail[end + 1..]),
                             width,
                             style,
                             false,
@@ -1427,7 +1506,14 @@ impl RenderContext<'_> {
                         (rows, Some(boundary))
                     }
                     None => (
-                        plain_from(tail, width, style, false, &Part::Text, stable.blocks),
+                        plain_from(
+                            &escape_terminal_controls(tail),
+                            width,
+                            style,
+                            false,
+                            &Part::Text,
+                            stable.blocks,
+                        ),
                         None,
                     ),
                 }
@@ -1548,7 +1634,7 @@ impl RenderContext<'_> {
             header.push(Span::styled(SPINNER_SLOT, bar.add_modifier(Modifier::BOLD)));
         }
         header.push(Span::styled(
-            format!("  {}", sanitize_terminal_text_inline(question)),
+            format!("  {}", escape_terminal_controls_inline(question)),
             Style::default().fg(self.theme.muted()),
         ));
         Line::from(header)
@@ -1559,7 +1645,7 @@ impl RenderContext<'_> {
         match kind {
             CellKind::User(text) => {
                 let body = plain(
-                    text,
+                    &escape_terminal_controls(text),
                     self.width.saturating_sub(2),
                     Style::default()
                         .fg(theme.text())
@@ -1585,7 +1671,7 @@ impl RenderContext<'_> {
                     .fg(theme.muted())
                     .add_modifier(Modifier::ITALIC);
                 let summary =
-                    sanitize_terminal_text_inline(text.trim().lines().next().unwrap_or_default())
+                    escape_terminal_controls_inline(text.trim().lines().next().unwrap_or_default())
                         .into_owned();
                 let (label, separator, hint) = ("∴ thinking", " · ", "  (ctrl+o)");
                 let room = usize::from(self.width).saturating_sub(
@@ -1605,7 +1691,7 @@ impl RenderContext<'_> {
                     out.push(line, whole(Part::Text));
                 }
             }
-            CellKind::Tool(tool) => self.tool(tool, tool.depth, false, out, &mut 0, formatted),
+            CellKind::Tool(tool) => self.tool(tool, &self.run, tool.depth, out, &mut 0, formatted),
             CellKind::Notice(level, text) => {
                 let (icon, color) = match level {
                     NoticeLevel::Info => ("ℹ ", theme.muted()),
@@ -1613,7 +1699,7 @@ impl RenderContext<'_> {
                     NoticeLevel::Error => ("✗ ", theme.thinking_max()),
                 };
                 let body = plain(
-                    text,
+                    &escape_terminal_controls(text),
                     self.width.saturating_sub(2),
                     Style::default().fg(color),
                     false,
@@ -1626,7 +1712,7 @@ impl RenderContext<'_> {
                 );
             }
             CellKind::Summary(text) => {
-                let label = format!(" {} ", sanitize_terminal_text_inline(text));
+                let label = format!(" {} ", escape_terminal_controls_inline(text));
                 let fill = usize::from(self.width).saturating_sub(label.chars().count() + 2);
                 out.push(
                     Line::from(vec![
@@ -1638,6 +1724,17 @@ impl RenderContext<'_> {
                 );
             }
         }
+    }
+
+    fn detail(&self, text: &str, out: &mut Output) {
+        let body = plain(
+            &escape_terminal_controls(text),
+            self.width.saturating_sub(2),
+            Style::default().fg(self.theme.border()),
+            false,
+            &Part::Text,
+        );
+        out.prefixed(body, Span::raw("  "), Span::raw("  "));
     }
 
     fn said(&self, said: &Said, out: &mut Output) {
@@ -1690,68 +1787,18 @@ impl RenderContext<'_> {
     fn tool(
         &self,
         tool: &ToolCell,
+        run: &[&ToolCell],
         depth: usize,
-        nested: bool,
         out: &mut Output,
         ordinal: &mut usize,
         formatted: &mut Formatted,
     ) {
         let id = *ordinal;
+        let nested = id > 0;
         *ordinal += 1;
         let theme = self.theme;
         let indent = "  ".repeat(depth);
-        let (icon, color) = match tool.status {
-            ToolStatus::Running => (SPINNER_SLOT, theme.accent()),
-            ToolStatus::Completed if tool.unsuccessful() => ("✗", theme.thinking_max()),
-            ToolStatus::Completed => ("✓", theme.thinking_low()),
-            ToolStatus::Failed => ("✗", theme.thinking_max()),
-            ToolStatus::Cancelled => ("⊘", theme.muted()),
-            ToolStatus::Yielded => ("↻", theme.accent()),
-        };
-        let muted = Style::default().fg(theme.muted());
-        let mut header = vec![
-            Span::raw(indent.clone()),
-            Span::styled(icon, Style::default().fg(color)),
-            Span::raw(" "),
-            Span::styled(
-                sanitize_terminal_text_inline(&tool.name).into_owned(),
-                Style::default()
-                    .fg(theme.text())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if !tool.title.is_empty() {
-            header.push(Span::styled(
-                format!(" {}", sanitize_terminal_text_inline(&tool.title)),
-                muted,
-            ));
-        }
-        if let Some(duration) = tool.duration {
-            header.push(Span::styled(
-                format!(
-                    " · {}",
-                    format_duration(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-                ),
-                muted,
-            ));
-        } else if tool.status == ToolStatus::Running {
-            out.clocks
-                .push((out.lines.len(), header.len(), tool.started_at));
-            header.push(Span::styled("", muted));
-        }
-        if let Some(code) = tool.exit_code.filter(|code| *code != 0) {
-            header.push(Span::styled(
-                format!(" · exit {code}"),
-                Style::default().fg(theme.thinking_max()),
-            ));
-        }
-        for detail in &tool.details {
-            header.push(Span::styled(
-                format!(" · {}", sanitize_terminal_text_inline(detail)),
-                muted,
-            ));
-        }
-        out.push(Line::from(header), whole(Part::Header(id)));
+        self.header(tool, run, &indent, id, out);
         let collapsed = self.mode == DisplayMode::Collapsed;
         let inner = self
             .width
@@ -1788,14 +1835,33 @@ impl RenderContext<'_> {
                 Span::styled(format!("{indent}  │ "), gutter),
             );
         }
-        for child in &tool.children {
-            self.tool(child, depth + 1, true, out, ordinal, formatted);
+        let mut start = 0;
+        for (position, child) in tool.children.iter().enumerate() {
+            let next = tool.children.get(position + 1);
+            if collapsed && next.is_some_and(|next| related(child, next)) {
+                *ordinal += 1;
+                continue;
+            }
+            let run = tool.children[start..=position]
+                .iter()
+                .filter(|_| start < position)
+                .collect::<Vec<_>>();
+            self.tool(child, &run, depth + 1, out, ordinal, formatted);
+            start = position + 1;
         }
         let output = match self.mode {
             DisplayMode::Raw if !tool.raw_output.is_empty() => tool.raw_output.as_str(),
             _ => tool.output.as_str(),
         };
-        let show_output = (!nested && !self.quiet) || !collapsed || tool.unsuccessful();
+        let output = match tool.status {
+            ToolStatus::Failed => escape_terminal_controls(output),
+            _ => Cow::Borrowed(output),
+        };
+        let output = output.as_ref();
+        let show_output = !(collapsed && failed_inline(tool))
+            && ((!nested && !self.quiet && tool.output_preview)
+                || !collapsed
+                || tool.unsuccessful());
         if show_output && !output.trim().is_empty() {
             let (body, language) = if self.mode == DisplayMode::Raw {
                 (ToolBody::Text, "")
@@ -1814,6 +1880,125 @@ impl RenderContext<'_> {
                 Span::styled(format!("{indent}    "), gutter),
             );
         }
+    }
+
+    fn header(
+        &self,
+        tool: &ToolCell,
+        run: &[&ToolCell],
+        indent: &str,
+        id: usize,
+        out: &mut Output,
+    ) {
+        let theme = self.theme;
+        let collapsed = self.mode == DisplayMode::Collapsed;
+        let running = run
+            .iter()
+            .chain([&tool])
+            .any(|member| member.status == ToolStatus::Running);
+        let (icon, color) = match tool.status {
+            _ if running => (SPINNER_SLOT, theme.accent()),
+            ToolStatus::Running => (SPINNER_SLOT, theme.accent()),
+            ToolStatus::Completed if tool.unsuccessful() => ("✗", theme.thinking_max()),
+            ToolStatus::Completed => ("✓", theme.thinking_low()),
+            ToolStatus::Failed => ("✗", theme.thinking_max()),
+            ToolStatus::Cancelled => ("⊘", theme.muted()),
+            ToolStatus::Yielded => ("↻", theme.accent()),
+        };
+        let muted = Style::default().fg(theme.muted());
+        let failure = Style::default().fg(theme.thinking_max());
+        let lead = [
+            Span::raw(indent.to_owned()),
+            Span::styled(icon, Style::default().fg(color)),
+            Span::raw(" "),
+            Span::styled(
+                escape_terminal_controls_inline(&tool.name).into_owned(),
+                Style::default()
+                    .fg(theme.text())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        let mut tail = Vec::new();
+        let mut clock = None;
+        if run.is_empty() {
+            if let Some(duration) = tool.duration {
+                tail.push(Span::styled(
+                    format!(
+                        " · {}",
+                        format_duration(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+                    ),
+                    muted,
+                ));
+            }
+        } else {
+            tail.push(Span::styled(format!(" · {} calls", run.len()), muted));
+        }
+        if tool.duration.is_none() && tool.status == ToolStatus::Running {
+            clock = Some((tail.len(), tool.started_at));
+            tail.push(Span::styled("", muted));
+        }
+        if let Some(code) = tool.exit_code.filter(|code| *code != 0) {
+            tail.push(Span::styled(format!(" · exit {code}"), failure));
+        }
+        if run.is_empty() {
+            for detail in &tool.details {
+                tail.push(Span::styled(
+                    format!(" · {}", escape_terminal_controls_inline(detail)),
+                    muted,
+                ));
+            }
+        }
+        let reason = (collapsed && failed_inline(tool))
+            .then(|| {
+                tool.output
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            })
+            .flatten()
+            .map(|line| format!(" · {}", escape_terminal_controls_inline(line)));
+        let reserved = clock.map_or(0, |(_, started_at)| {
+            unicode::width(&format!(
+                " · {}",
+                elapsed_label(Instant::now().saturating_duration_since(started_at))
+            ))
+        });
+        let fixed = lead.iter().chain(&tail).map(Span::width).sum::<usize>() + reserved;
+        let available = usize::from(self.width).saturating_sub(fixed);
+        let title = if run.is_empty() {
+            escape_terminal_controls_inline(&shown_title(tool, collapsed)).into_owned()
+        } else {
+            String::new()
+        };
+        let title_width = match (run.is_empty(), title.is_empty()) {
+            (true, true) => 0,
+            (true, false) => unicode::width(&title) + 1,
+            (false, _) => available,
+        };
+        let reason_width = reason.as_deref().map_or(0, unicode::width);
+        let reason_room = reason_width.min(available - title_width.min(available / 2));
+        let title_room = (available - reason_room).saturating_sub(1);
+        let mut header = Vec::from(lead);
+        let text = match (title_room > 0 && title_width > 0, run.is_empty()) {
+            (false, _) => String::new(),
+            (true, true) => unicode::ellipsize(&title, title_room),
+            (true, false) => listed(run, collapsed, title_room),
+        };
+        if !text.is_empty() {
+            header.push(Span::styled(format!(" {text}"), muted));
+        }
+        if let Some((slot, started_at)) = clock {
+            out.clocks
+                .push((out.lines.len(), header.len() + slot, started_at));
+        }
+        header.extend(tail);
+        if let Some(reason) = reason.filter(|_| reason_room > 0) {
+            header.push(Span::styled(
+                unicode::ellipsize(&reason, reason_room),
+                failure,
+            ));
+        }
+        out.push(Line::from(header), whole(Part::Header(id)));
     }
 
     fn body(
@@ -2222,6 +2407,85 @@ fn trim_url(mut url: &str) -> &str {
         }
         url = &url[..url.len() - 1];
     }
+}
+
+fn failed_inline(tool: &ToolCell) -> bool {
+    tool.status == ToolStatus::Failed && tool.exit_code.is_none()
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+fn shown_title(tool: &ToolCell, collapsed: bool) -> Cow<'_, str> {
+    if collapsed && !tool.files.is_empty() {
+        return Cow::Owned(
+            tool.files
+                .iter()
+                .map(|path| file_name(path))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    Cow::Borrowed(&tool.title)
+}
+
+fn listed(run: &[&ToolCell], collapsed: bool, room: usize) -> String {
+    let mut names = Vec::<String>::new();
+    for tool in run.iter().rev() {
+        let title = shown_title(tool, collapsed);
+        let name = escape_terminal_controls_inline(title.lines().next().unwrap_or_default());
+        if !name.is_empty() && !names.iter().any(|seen| *seen == name) {
+            names.push(name.into_owned());
+        }
+    }
+    names.reverse();
+    let mut shown = 0;
+    let mut used = 0;
+    while shown < names.len() {
+        let piece = unicode::width(&names[names.len() - 1 - shown]) + if shown > 0 { 2 } else { 0 };
+        let left = names.len() - shown - 1;
+        let count = if left == 0 {
+            0
+        } else {
+            unicode::width(&format!("+{left}, "))
+        };
+        if shown > 0 && used + piece + count > room {
+            break;
+        }
+        used += piece;
+        shown += 1;
+    }
+    let mut text = match names.len() - shown {
+        0 => String::new(),
+        older => format!("+{older}, "),
+    };
+    text.push_str(&names[names.len() - shown..].join(", "));
+    unicode::ellipsize(&text, room)
+}
+
+fn related(previous: &ToolCell, next: &ToolCell) -> bool {
+    previous.name == next.name
+        && [previous, next].into_iter().all(|tool| {
+            tool.children.is_empty()
+                && tool.input_body != ToolBody::Diff
+                && matches!(tool.status, ToolStatus::Running | ToolStatus::Completed)
+                && !tool.unsuccessful()
+        })
+}
+
+fn joins(previous: &CellKind, next: &CellKind) -> bool {
+    let (CellKind::Tool(previous), CellKind::Tool(next)) = (previous, next) else {
+        return false;
+    };
+    [previous, next]
+        .into_iter()
+        .all(|tool| tool.depth == 0 && tool.input.is_empty())
+        && related(previous, next)
 }
 
 const fn is_step(kind: &CellKind) -> bool {

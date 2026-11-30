@@ -141,6 +141,28 @@ pub fn ellipsize(text: &str, width_max: usize) -> String {
     result
 }
 
+pub fn ellipsize_start(text: &str, width_max: usize) -> String {
+    if width(text) <= width_max {
+        return text.to_owned();
+    }
+    let Some(room) = width_max.checked_sub(width("…")) else {
+        return String::new();
+    };
+    let pieces = graphemes(text).collect::<Vec<_>>();
+    let mut used = 0;
+    let mut start = pieces.len();
+    while let Some(&piece) = start.checked_sub(1).and_then(|index| pieces.get(index)) {
+        used += width(piece);
+        if used > room {
+            break;
+        }
+        start -= 1;
+    }
+    let mut result = String::from("…");
+    result.extend(pieces[start..].iter().copied());
+    result
+}
+
 pub fn width(text: &str) -> usize {
     if text.is_ascii() {
         return ascii_width(text.as_bytes(), Following::Plain);

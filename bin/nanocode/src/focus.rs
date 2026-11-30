@@ -6,12 +6,16 @@ use nanocode::{
     subagents::{AgentDescriptor, AgentDirectoryEntry, AgentId, MessagePriority},
 };
 use nanocode_tui::{
+    picker::{Picker, PickerItem},
     transcript::{NoticeLevel, Transcript, TranscriptPolicy},
     tree::{NodeStatus, TreeNode},
 };
 
 use crate::{
-    app::{App, AppEvent, DIFF_PREVIEW_LINES, TOOL_PREVIEW_LINES, subagent_status},
+    app::{
+        App, AppEvent, DIFF_PREVIEW_LINES, Overlay, PickerPurpose, TOOL_PREVIEW_LINES,
+        subagent_status,
+    },
     commands::Candidate,
     events::{EventMapper, subagent_prompt_display},
     side::SIDE_AGENT,
@@ -290,6 +294,50 @@ impl App {
             Some(id) => self.focus_on(Scope::Main, id),
             None if self.focus.is_some() => self.unfocus(Scope::Main),
             None => self.flash("no subagents to focus"),
+        }
+    }
+
+    pub(crate) fn agent_rows(&self) -> Vec<(usize, AgentId, String, &'static str)> {
+        self.tree
+            .ordered()
+            .into_iter()
+            .filter_map(|(depth, _, node)| {
+                Scope::Main
+                    .agent_id(&node.id)
+                    .map(|id| (depth, id, node.label.clone(), node.status.label()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_agent_list(&mut self) {
+        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_agent_list", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let agents = self.agent_rows();
+        if agents.is_empty() {
+            self.flash("no other agents · /agents all lists finished ones");
+            return;
+        }
+        let mut ids = vec![None];
+        let mut items =
+            vec![PickerItem::choice(Scope::Main.thread()).current(self.focus.is_none())];
+        for (depth, id, label, status) in agents {
+            ids.push(Some(id));
+            items.push(
+                PickerItem::choice(format!("{}{label}", "  ".repeat(depth)))
+                    .detail(status)
+                    .current(self.focus == Some(id)),
+            );
+        }
+        let picker = Picker::new("Agents", items)
+            .filterable()
+            .footer("type to filter · enter switches · esc or ctrl+x goes back");
+        self.overlay = Some(Overlay::Picker(PickerPurpose::Agents(ids), picker));
+    }
+
+    pub(crate) fn switch_agent(&mut self, id: Option<AgentId>) {
+        match id {
+            Some(id) if self.focus != Some(id) => self.focus_on(Scope::Main, id),
+            None if self.focus.is_some() => self.unfocus(Scope::Main),
+            _ => {}
         }
     }
 

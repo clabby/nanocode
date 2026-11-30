@@ -20,10 +20,11 @@ pub enum Mutation {
     CapacityUntyped,
     DeliveryFresh,
     CancelUnretried,
+    RemoteConversationClaimed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -41,6 +42,7 @@ impl Mutation {
         Self::CapacityUntyped,
         Self::DeliveryFresh,
         Self::CancelUnretried,
+        Self::RemoteConversationClaimed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -62,6 +64,7 @@ impl Mutation {
             Self::CapacityUntyped => "subagents_capacity_untyped",
             Self::DeliveryFresh => "subagents_delivery_fresh",
             Self::CancelUnretried => "subagents_cancel_unretried",
+            Self::RemoteConversationClaimed => "subagents_remote_conversation_claimed",
         }
     }
 }

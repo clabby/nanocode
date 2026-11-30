@@ -436,6 +436,8 @@ impl Durable {
                     host_call_bound: None,
                     max_row_bytes: None,
                     max_tail_bytes: None,
+                    max_tail_rows: None,
+                    snapshot_cost_ratio: None,
                     restarts: u64::MAX,
                     retain_finished: None,
                     retired_max: None,
@@ -1299,6 +1301,11 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     }
     if options.child_mutation == ChildMutation::CancelUnretried {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::CancelUnretried);
+    }
+    if options.child_mutation == ChildMutation::ConversationClaimed {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::RemoteConversationClaimed,
+        );
     }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {

@@ -226,6 +226,10 @@ async fn held(logs: &ThreadLogs, thread: &str) -> Result<(), StoreError> {
     unclaimed(logs, thread).await
 }
 
+fn heaped<F: Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(future())
+}
+
 async fn settled(logs: &ThreadLogs, thread: &str, policy: &Policy) -> Result<(), StoreError> {
     let within = policy
         .host_call_bound
@@ -615,20 +619,21 @@ impl OneLogOver {
         F: Fn(Serving) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        let serving = self.fresh().await.map_err(E::of)?;
-        match command(serving.clone()).await {
+        let serving = heaped(|| self.fresh()).await.map_err(E::of)?;
+        match heaped(|| command(serving.clone())).await {
             Err(_) if matches!(&serving, Serving::Legacy(old) if old.log.handed()) => {
-                settled(&self.logs, &self.thread, &self.policy)
+                heaped(|| settled(&self.logs, &self.thread, &self.policy))
                     .await
                     .map_err(E::of)?;
-                command(self.fresh().await.map_err(E::of)?).await
+                let serving = heaped(|| self.fresh()).await.map_err(E::of)?;
+                heaped(|| command(serving)).await
             }
             Err(error) if error.lost() && !sim::mutated(sim::Mutation::LostUnretried) => {
                 if let Serving::Legacy(old) = &serving {
                     old.log.supersede();
                 }
-                let serving = self.again(&serving).await.map_err(E::of)?;
-                command(serving).await
+                let serving = heaped(|| self.again(&serving)).await.map_err(E::of)?;
+                heaped(|| command(serving)).await
             }
             answered => answered,
         }

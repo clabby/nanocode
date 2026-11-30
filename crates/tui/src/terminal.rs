@@ -433,6 +433,10 @@ impl TerminalSession {
         Ok(())
     }
 
+    pub const fn set_notifications(&mut self, notifications: Notifications) {
+        self.options.notifications = notifications;
+    }
+
     pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
         if enabled == self.options.mouse_capture {
             return Ok(());

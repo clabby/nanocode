@@ -2665,7 +2665,7 @@ async fn accept_idle_route(
             }
         }
     }
-    if !execution.identifies_prompts() {
+    if !execution.identifies_prompts() && request_id.is_none() {
         if let Err(error) = execution
             .accepted_input(&events, &prompt, "prompt", None)
             .await

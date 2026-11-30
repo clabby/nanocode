@@ -1189,7 +1189,7 @@ mod store {
             } else {
                 self.peek_head(id).await?
             };
-            let Some(state) = state else {
+            let Some(mut state) = state else {
                 return Ok(Vec::new());
             };
             let sealed = state
@@ -1255,6 +1255,13 @@ mod store {
                 Some(request_id) => state.operation(request_id).is_some(),
                 None => state.first_pending_operation().is_some(),
             };
+            if !found(&state)
+                && let Some(request_id) = request_id
+            {
+                state
+                    .probe(&mut self.store.clone(), id, &mut HashSet::new(), request_id)
+                    .await?;
+            }
             let excluded = request_id.is_some_and(|request_id| state.receipts_exclude(request_id));
             if !found(&state) && !excluded {
                 state

@@ -14,6 +14,7 @@ const PAGED_BLOBS_RELEASE: Release = Release::Unreleased;
 const RESPONSE_PARTS_RELEASE: Release = Release::Unreleased;
 const MODEL_OUT_REFS_RELEASE: Release = Release::Unreleased;
 const INDEX_RUNS_RELEASE: Release = Release::Unreleased;
+const WRITTEN_AHEAD_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
 const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
@@ -23,6 +24,7 @@ const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
 const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
+const WRITTEN_AHEAD_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u8 = 0;
 static OPTED: AtomicU8 = AtomicU8::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
@@ -49,10 +51,11 @@ pub enum Layout {
     ResponseParts,
     ModelOutRefs,
     IndexRuns,
+    WrittenAhead,
 }
 
 impl Layout {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
@@ -62,6 +65,7 @@ impl Layout {
         Self::ResponseParts,
         Self::ModelOutRefs,
         Self::IndexRuns,
+        Self::WrittenAhead,
     ];
 
     #[must_use]
@@ -76,6 +80,7 @@ impl Layout {
             Self::ResponseParts => "response_parts",
             Self::ModelOutRefs => "model_out_refs",
             Self::IndexRuns => "index_runs",
+            Self::WrittenAhead => "written_ahead",
         }
     }
 
@@ -90,6 +95,7 @@ impl Layout {
             Self::ResponseParts => RESPONSE_PARTS_RELEASE,
             Self::ModelOutRefs => MODEL_OUT_REFS_RELEASE,
             Self::IndexRuns => INDEX_RUNS_RELEASE,
+            Self::WrittenAhead => WRITTEN_AHEAD_RELEASE,
         }
     }
 
@@ -105,6 +111,7 @@ impl Layout {
             Self::ResponseParts => RESPONSE_PARTS_DEFAULT,
             Self::ModelOutRefs => MODEL_OUT_REFS_DEFAULT,
             Self::IndexRuns => INDEX_RUNS_DEFAULT,
+            Self::WrittenAhead => WRITTEN_AHEAD_DEFAULT,
         }
     }
 

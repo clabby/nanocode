@@ -845,6 +845,23 @@ impl Driver {
             command.reject(error);
             return;
         }
+        if self.state.receipts_paged()
+            && self.needs_receipts(&command)
+            && let Some(id) = Self::receipt_id(&command)
+            && let Err(error) = self
+                .state
+                .probe(
+                    &mut *self.store,
+                    &self.state_id,
+                    &mut self.committed_records,
+                    id,
+                )
+                .await
+        {
+            self.poisoned = true;
+            command.reject(error);
+            return;
+        }
         if self.needs_receipts(&command)
             && let Err(error) = self
                 .state
@@ -1500,11 +1517,30 @@ impl Driver {
         if self.state.receipts_loaded() {
             return false;
         }
-        let operation_id = match command {
-            Command::IdentifiedSteerAccepted { message_id, .. }
-            | Command::SteerReceipt { message_id, .. } => {
-                return !self.state.receipts_exclude_steer(message_id);
+        if let Command::IdentifiedSteerAccepted { message_id, .. }
+        | Command::SteerReceipt { message_id, .. } = command
+        {
+            return !self.state.receipts_exclude_steer(message_id);
+        }
+        match Self::receipt_id(command) {
+            Some(operation_id) => {
+                self.state.operation(operation_id).is_none()
+                    && !self.state.receipts_exclude(operation_id)
             }
+            None => matches!(
+                command,
+                Command::DiscardUnused { .. }
+                    | Command::CarrySteers { .. }
+                    | Command::PruneReceipts { .. }
+                    | Command::State { .. }
+            ),
+        }
+    }
+
+    fn receipt_id(command: &Command) -> Option<&str> {
+        let id = match command {
+            Command::IdentifiedSteerAccepted { message_id, .. }
+            | Command::SteerReceipt { message_id, .. } => message_id,
             Command::Abandonable { .. }
             | Command::Acquire { .. }
             | Command::AcquireAgent { .. }
@@ -1517,7 +1553,11 @@ impl Driver {
             | Command::LoadPayloads { .. }
             | Command::PendingTurn { .. }
             | Command::Record { .. }
-            | Command::Stage { .. } => return false,
+            | Command::Stage { .. }
+            | Command::DiscardUnused { .. }
+            | Command::CarrySteers { .. }
+            | Command::PruneReceipts { .. }
+            | Command::State { .. } => return None,
             Command::Admit { operation_id, .. }
             | Command::AdmitAutomatic {
                 candidate_operation_id: operation_id,
@@ -1541,12 +1581,8 @@ impl Driver {
             | Command::RetainedSteers { operation_id, .. }
             | Command::UnfinishedOperation { operation_id, .. }
             | Command::WithdrawSteer { operation_id, .. } => operation_id,
-            Command::DiscardUnused { .. }
-            | Command::CarrySteers { .. }
-            | Command::PruneReceipts { .. }
-            | Command::State { .. } => return true,
         };
-        self.state.operation(operation_id).is_none() && !self.state.receipts_exclude(operation_id)
+        Some(id)
     }
 
     fn handle_release(&mut self, release: ReleaseSignal) {
@@ -2693,6 +2729,12 @@ impl Driver {
         if let Some(format) = self.state_format {
             next.write_format(format)?;
         }
+        next.read_spine(
+            &mut *self.store,
+            &self.state_id,
+            &mut self.committed_records,
+        )
+        .await?;
         let summaries = self.store.supports_summaries();
         let preview = if summaries && next.session().is_some() {
             self.preview(&next).await.map_err(|error| {

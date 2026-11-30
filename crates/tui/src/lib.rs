@@ -7,6 +7,7 @@ pub mod diff;
 pub mod effort;
 pub mod file_finder;
 pub mod format;
+pub mod fuzzy;
 pub mod highlight;
 pub mod history;
 pub mod input;

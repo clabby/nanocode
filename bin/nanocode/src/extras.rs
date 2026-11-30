@@ -45,8 +45,24 @@ impl nanocode_process::OutputSink for ShellSink {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mention {
+    File,
+    Skill,
+}
+
+impl Mention {
+    pub const fn sigil(self) -> char {
+        match self {
+            Self::File => '@',
+            Self::Skill => '$',
+        }
+    }
+}
+
 pub struct Finder {
     pub start: usize,
+    pub mention: Mention,
     pub finder: FileFinder,
 }
 
@@ -188,7 +204,15 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
 impl App {
     pub(crate) fn update_finder(&mut self) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "update_finder", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let Some((start, query)) = self.composer.mention('@') else {
+        let Some((mention, start, query)) =
+            [Mention::File, Mention::Skill]
+                .into_iter()
+                .find_map(|mention| {
+                    self.composer
+                        .mention(mention.sigil())
+                        .map(|(start, query)| (mention, start, query.to_owned()))
+                })
+        else {
             self.finder = None;
             self.finder_dismissed = None;
             return;
@@ -196,11 +220,22 @@ impl App {
         if self.finder_dismissed == Some(start) {
             return;
         }
-        let query = query.to_owned();
+        if self
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.mention != mention)
+        {
+            self.finder = None;
+        }
+        if mention == Mention::Skill {
+            self.update_skill_finder(start, &query);
+            return;
+        }
         match &self.workspace_files {
             Some(files) => {
                 let finder = self.finder.get_or_insert_with(|| Finder {
                     start,
+                    mention,
                     finder: FileFinder::new(files.clone()),
                 });
                 finder.start = start;
@@ -218,6 +253,44 @@ impl App {
         }
     }
 
+    fn update_skill_finder(&mut self, start: usize, query: &str) {
+        let skills = match &self.workspace_skills {
+            Some(skills) => skills,
+            None => {
+                let loaded = nanocode_home::AgentHome::from_env().map(|home| {
+                    home.skills_for(&home.project(&self.host.config.workspace))
+                        .skills
+                        .into_iter()
+                        .map(|skill| skill.name)
+                        .collect::<Vec<_>>()
+                });
+                match loaded {
+                    Ok(skills) => self.workspace_skills.insert(skills),
+                    Err(error) => {
+                        self.notice(NoticeLevel::Error, format!("skills: {error}"));
+                        self.finder_dismissed = Some(start);
+                        return;
+                    }
+                }
+            }
+        };
+        if skills.is_empty() {
+            self.finder = None;
+            return;
+        }
+        let skills = skills.clone();
+        let finder = self.finder.get_or_insert_with(|| Finder {
+            start,
+            mention: Mention::Skill,
+            finder: FileFinder::new(skills),
+        });
+        finder.start = start;
+        finder.finder.set_query(query);
+        if finder.finder.matches() == 0 {
+            self.finder = None;
+        }
+    }
+
     pub(crate) fn files_loaded(&mut self, files: Result<Vec<String>, String>) {
         self.files_loading = false;
         match files {
@@ -229,23 +302,26 @@ impl App {
         }
     }
 
-    pub(crate) fn accept_finder(&mut self) -> bool {
+    pub(crate) fn accept_finder(&mut self, open: bool) -> bool {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "accept_finder", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let Some(finder) = self.finder.take() else {
+        let Some(mut finder) = self.finder.take() else {
             return false;
         };
-        match finder.finder.selected() {
-            Some(path) => {
-                let replacement = format!("@{path} ");
-                self.composer
-                    .replace_before_cursor(finder.start, &replacement);
-                true
-            }
-            None => {
-                self.finder = Some(finder);
-                false
-            }
+        let Some(selected) = finder.finder.selected().map(str::to_owned) else {
+            self.finder = Some(finder);
+            return false;
+        };
+        let sigil = finder.mention.sigil();
+        if open && finder.mention == Mention::File && selected.ends_with('/') {
+            self.composer
+                .replace_before_cursor(finder.start, &format!("{sigil}{selected}"));
+            finder.finder.set_query(&selected);
+            self.finder = Some(finder);
+            return true;
         }
+        self.composer
+            .replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
+        true
     }
 
     pub(crate) fn dismiss_finder(&mut self) {

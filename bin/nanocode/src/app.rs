@@ -57,7 +57,9 @@ pub(crate) enum Redraw {
     Immediate,
 }
 pub const SPINNER_FRAME: Duration = Duration::from_millis(80);
-pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(2);
+pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(3);
+pub const ESCAPE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
+pub const ESCAPE_CLEAR_WINDOW: Duration = Duration::from_millis(500);
 pub const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
 pub const TOOL_PREVIEW_LINES: usize = 6;
 pub const DIFF_PREVIEW_LINES: usize = 40;
@@ -243,6 +245,34 @@ pub enum PickerPurpose {
     Theme,
     Skill(Vec<String>),
     Rewind(Vec<crate::rewind::Rewind>),
+    Help(Vec<Option<crate::slash::HelpEntry>>),
+    StatusLine,
+    Login,
+    Agents(Vec<Option<nanocode::subagents::AgentId>>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Escape {
+    Interrupt,
+    Clear,
+    Rewind,
+}
+
+impl Escape {
+    const fn window(self) -> Duration {
+        match self {
+            Self::Interrupt | Self::Rewind => ESCAPE_INTERRUPT_WINDOW,
+            Self::Clear => ESCAPE_CLEAR_WINDOW,
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Interrupt => "esc again to interrupt",
+            Self::Clear => "esc again to clear",
+            Self::Rewind => "esc again to rewind",
+        }
+    }
 }
 
 pub enum Overlay {
@@ -254,7 +284,7 @@ pub enum Overlay {
         then_tier: bool,
         dial: EffortDial,
     },
-    Help,
+    Help(usize),
 }
 
 /// Signalled once the interactive interface has drawn its first frame: work that the
@@ -278,6 +308,7 @@ pub struct Launch {
     pub reload: Option<reload::State>,
     pub reload_path: Option<PathBuf>,
     pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    pub last_session: crate::slash::LastSession,
 }
 
 pub struct App {
@@ -311,6 +342,7 @@ pub struct App {
     pub(crate) finder_dismissed: Option<usize>,
     pub(crate) command_choice: Option<crate::commands::Choice>,
     pub(crate) workspace_files: Option<Vec<String>>,
+    pub(crate) workspace_skills: Option<Vec<String>>,
     pub(crate) files_loading: bool,
     pub(crate) attachments: Vec<PathBuf>,
     attachments_by_id: HashMap<String, Vec<PathBuf>>,
@@ -340,7 +372,7 @@ pub struct App {
     reload_side: Option<crate::side::SavedSide>,
     pub(crate) reload_focus: Option<nanocode::subagents::AgentId>,
     quit_armed: Option<Instant>,
-    esc_armed: Option<Instant>,
+    esc_armed: Option<(Escape, Instant)>,
     pub(crate) shells: Vec<crate::extras::Shell>,
     stashed_draft: Option<String>,
     dragging: Option<bool>,
@@ -357,6 +389,7 @@ pub struct App {
     pub(crate) naming: Option<crate::naming::Naming>,
     pub(crate) rewinds: Vec<crate::rewind::Rewind>,
     pub(crate) boundary: Option<crate::rewind::Before>,
+    pub(crate) slash: crate::slash::Slash,
 }
 
 pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
@@ -903,8 +936,8 @@ impl App {
         self.status = Some((text.into(), Instant::now() + view::STATUS_VISIBLE));
     }
 
-    pub(crate) fn confirm(&mut self, text: impl Into<String>) {
-        self.status = Some((text.into(), Instant::now() + QUIT_CONFIRMATION));
+    pub(crate) fn confirm(&mut self, text: impl Into<String>, window: Duration) {
+        self.status = Some((text.into(), Instant::now() + window));
     }
 
     pub(crate) fn local_id_pub(&mut self, prefix: &str) -> String {
@@ -1495,6 +1528,7 @@ impl App {
     }
 
     fn generated_event(&mut self, generation: u64, event: &TimedAgentEvent) -> Redraw {
+        self.slash.stream_events += 1;
         if generation == self.generation {
             self.agent_event(
                 &event.event,
@@ -1627,9 +1661,8 @@ impl App {
         if self.quit || !matches!(self.turn, TurnState::Idle) || self.agent.is_none() {
             return;
         }
-        if self.interrupting || self.esc_armed.is_some() {
+        if (self.interrupting || self.esc_armed.take().is_some()) && self.quit_armed.is_none() {
             self.status = None;
-            self.esc_armed = None;
         }
         self.interrupting = false;
         if let Some((model, thinking, tier, route)) = self.pending_switch.take() {
@@ -1988,6 +2021,7 @@ impl App {
                         Err(error) => self.flash(format!("copy failed: {error}")),
                     }
                 }
+                self.terminal_request(terminal);
                 if std::mem::take(&mut self.toggle_mouse) {
                     let enabled = !terminal.mouse_capture();
                     drop(terminal.set_mouse_capture(enabled));
@@ -2052,7 +2086,10 @@ impl App {
                 };
                 selected || handled
             }
-            Event::Resize(..) => true,
+            Event::Resize(..) => {
+                self.slash.resizes += 1;
+                true
+            }
             Event::FocusGained | Event::FocusLost => {
                 terminal.set_focused(event == Event::FocusGained);
                 false
@@ -2141,6 +2178,9 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent, terminal: &mut TerminalSession) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if !(control && key.code == KeyCode::Char('c')) && self.quit_armed.take().is_some() {
+            self.status = None;
+        }
         if self.overlay.is_some() {
             self.overlay_key(key);
             return;
@@ -2154,20 +2194,24 @@ impl App {
         }
         if self.finder.is_some() {
             match key.code {
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k')
+                    if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_previous();
                     }
                     return;
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j')
+                    if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_next();
                     }
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                    if self.accept_finder() || key.code == KeyCode::Tab {
+                    if self.accept_finder(key.code == KeyCode::Tab) || key.code == KeyCode::Tab {
                         return;
                     }
                 }
@@ -2187,97 +2231,76 @@ impl App {
             {
                 self.side_ctrl_c();
             }
-            KeyCode::Char('c') if control => {
-                if !self.composer.is_empty() {
-                    self.stashed_draft = Some(self.composer.take());
-                    self.flash("draft cleared · ctrl+z to restore");
-                } else if self
-                    .quit_armed
-                    .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-                {
-                    self.quit = true;
-                } else {
-                    self.quit_armed = Some(Instant::now());
-                    self.confirm(if busy {
-                        "press ctrl+c again to quit · the turn continues when you resume · esc esc interrupts it"
-                    } else {
-                        "press ctrl+c again to quit"
-                    });
-                }
+            KeyCode::Char('c') if control && self.active_transcript().expanded() => {
+                self.close_full_detail();
             }
-            KeyCode::Char('z') if control => match self.stashed_draft.take() {
-                Some(draft) => {
-                    let current = self.composer.take();
-                    self.composer.set_text(if current.is_empty() {
-                        draft
-                    } else {
-                        format!("{draft}\n{current}")
-                    });
-                }
-                None => self.flash("no cleared draft to restore"),
-            },
+            KeyCode::Char('c') if control => self.ctrl_c(busy),
+            KeyCode::Char('d') if control && self.composer.is_empty() && !busy => {
+                self.quit = true;
+            }
+            KeyCode::Char('z') if control => self.suspend(),
+            KeyCode::Char('z') if alt => self.restore_draft(),
+            KeyCode::Esc if self.composer.clear_selection() => {}
             KeyCode::Esc if self.panes.side_active() => self.side_escape(),
-            KeyCode::Esc => {
-                if busy || self.focus.is_some() {
-                    if self
-                        .esc_armed
-                        .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-                    {
-                        self.esc_armed = None;
-                        match self.focus {
-                            Some(id) => self.interrupt_focused(Scope::Main, id),
-                            None => self.interrupt(),
-                        }
-                    } else {
-                        self.esc_armed = Some(Instant::now());
-                        self.confirm("press esc again to interrupt");
-                    }
-                } else if self.queue.selected().is_some() {
-                    self.queue.clear_selection();
-                } else if self.composer.is_empty() {
-                    if self
-                        .esc_armed
-                        .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-                    {
-                        self.esc_armed = None;
-                        self.status = None;
-                        self.open_rewind();
-                    } else {
-                        self.esc_armed = Some(Instant::now());
-                        self.confirm("press esc again to rewind");
-                    }
+            KeyCode::Esc if self.active_transcript().expanded() => self.close_full_detail(),
+            KeyCode::Esc => self.escape(busy),
+            KeyCode::Char('p') if control => self.command("model"),
+            KeyCode::Char('s') if control => self.command("thinking"),
+            KeyCode::Char('t') if control => self.cycle_thinking(),
+            KeyCode::Char('t') if alt => self.show_tree = !self.show_tree,
+            KeyCode::Char('o') if control => self.toggle_full_detail(),
+            KeyCode::Char('o') if alt => self.cycle_display_mode(),
+            KeyCode::Char('x') if control => self.open_agent_list(),
+            KeyCode::Up if key.modifiers.is_empty() && self.steer_waits() => self.recall_queued(),
+            KeyCode::Down
+                if key.modifiers.is_empty()
+                    && self.composer.is_empty()
+                    && !self.composer.history().is_browsing()
+                    && !self.agent_rows().is_empty() =>
+            {
+                self.open_agent_list();
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if self.composer.is_empty() {
+                    self.command("resume");
+                } else {
+                    self.flash("send or clear your draft first");
                 }
             }
-            KeyCode::Char('d') if control => self.command("model"),
-            KeyCode::Char('s') if control => self.command("thinking"),
-            KeyCode::Char('o') if control => {
-                let transcript = self.active_transcript();
-                let mode = transcript.cycle_mode();
-                let label = if transcript.is_quiet() && !transcript.expanded() {
-                    "quiet"
-                } else {
-                    mode.label()
-                };
-                self.flash(format!("tools: {label} · ctrl+o cycles"));
-            }
-            KeyCode::Char('t') if control => self.show_tree = !self.show_tree,
             KeyCode::Char('r') if control => self.open_recent_prompts(),
             KeyCode::Char('g') if control => self.edit_externally(terminal),
             KeyCode::Char('l') if control => drop(terminal.clear()),
             KeyCode::Char('v') if control => self.paste_image(),
-            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
-            KeyCode::PageUp => {
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help(0)),
+            KeyCode::PageUp if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_up(transcript.page());
             }
-            KeyCode::PageDown => {
+            KeyCode::PageDown if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_down(transcript.page());
             }
-            KeyCode::Home if control => self.active_transcript().scroll_to_top(),
-            KeyCode::End if control => self.active_transcript().scroll_to_bottom(),
+            KeyCode::Home if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_top();
+            }
+            KeyCode::End if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_bottom();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.selection() {
+                    self.pending_copy =
+                        Some((text.to_owned(), "copied the selection to the clipboard"));
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.cut() {
+                    self.pending_copy = Some((text, "cut the selection to the clipboard"));
+                    self.command_choice = None;
+                    self.update_finder();
+                }
+            }
             KeyCode::F(2) => self.cycle_focus(),
-            KeyCode::Up if alt => self.recall_queued(),
+            KeyCode::Up if alt && self.composer.is_empty() => self.recall_queued(),
             KeyCode::Char('u') if alt => self.recall_queued(),
             KeyCode::Tab
                 if self.composer.is_empty()
@@ -2324,15 +2347,179 @@ impl App {
         }
     }
 
-    fn command_popup_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty()
-            || !matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
-            )
-        {
-            return false;
+    fn ctrl_c(&mut self, busy: bool) {
+        if busy && !self.composer.is_empty() {
+            self.clear_draft();
+            return;
         }
+        if self
+            .quit_armed
+            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+        {
+            self.quit = true;
+            return;
+        }
+        let cleared = !busy && !self.composer.is_empty();
+        if busy {
+            self.stop_running();
+        } else if cleared {
+            self.stashed_draft = Some(self.composer.take());
+            self.finder = None;
+        }
+        self.quit_armed = Some(Instant::now());
+        self.confirm(
+            if cleared {
+                "press ctrl+c again to exit · alt+z restores the draft"
+            } else {
+                "press ctrl+c again to exit"
+            },
+            QUIT_CONFIRMATION,
+        );
+    }
+
+    fn escape(&mut self, busy: bool) {
+        if busy || self.focus.is_some() {
+            if self.press_escape(Escape::Interrupt) {
+                self.stop_running();
+            }
+        } else if self.queue.selected().is_some() {
+            self.queue.clear_selection();
+        } else if !self.composer.is_empty() {
+            if self.press_escape(Escape::Clear) {
+                self.clear_draft();
+            }
+        } else if self.press_escape(Escape::Rewind) {
+            self.open_rewind();
+        }
+    }
+
+    fn press_escape(&mut self, gesture: Escape) -> bool {
+        if self
+            .esc_armed
+            .is_some_and(|(armed, at)| armed == gesture && at.elapsed() < gesture.window())
+        {
+            self.esc_armed = None;
+            self.status = None;
+            return true;
+        }
+        self.esc_armed = Some((gesture, Instant::now()));
+        self.confirm(gesture.hint(), gesture.window());
+        false
+    }
+
+    fn stop_running(&mut self) {
+        match self.focus {
+            Some(id) => self.interrupt_focused(Scope::Main, id),
+            None => self.interrupt(),
+        }
+    }
+
+    fn clear_draft(&mut self) {
+        self.stashed_draft = Some(self.composer.take());
+        self.finder = None;
+        self.flash("draft cleared · alt+z restores it");
+    }
+
+    fn restore_draft(&mut self) {
+        let Some(draft) = self.stashed_draft.take() else {
+            self.flash("no cleared draft to restore");
+            return;
+        };
+        let current = self.composer.take();
+        self.composer.set_text(if current.is_empty() {
+            draft
+        } else {
+            format!("{draft}\n{current}")
+        });
+    }
+
+    #[cfg(unix)]
+    fn suspend(&mut self) {
+        if let Err(error) = nanocode_sys::unix::signal::raise(nanocode_sys::libc::SIGTSTP) {
+            self.flash(format!("suspend failed: {error}"));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn suspend(&mut self) {
+        self.flash("ctrl+z suspends to the shell only on unix");
+    }
+
+    fn toggle_full_detail(&mut self) {
+        let transcript = self.active_transcript();
+        transcript.toggle_expanded();
+        let open = transcript.expanded();
+        self.flash(if open {
+            "full detail · ctrl+o or esc closes · alt+o cycles beautified and raw"
+        } else {
+            "full detail closed"
+        });
+    }
+
+    fn close_full_detail(&mut self) {
+        self.active_transcript()
+            .set_mode(nanocode_tui::transcript::DisplayMode::Collapsed);
+        self.flash("full detail closed");
+    }
+
+    fn cycle_display_mode(&mut self) {
+        let transcript = self.active_transcript();
+        let mode = transcript.cycle_mode();
+        let label = if transcript.is_quiet() && !transcript.expanded() {
+            "quiet"
+        } else {
+            mode.label()
+        };
+        self.flash(format!("tools: {label} · alt+o cycles"));
+    }
+
+    fn cycle_thinking(&mut self) {
+        let (model, thinking, tier, route) = self
+            .pending_switch
+            .clone()
+            .unwrap_or_else(|| (self.model.clone(), self.thinking, self.tier, self.route));
+        let levels = model
+            .capabilities(nanocode::ModelTransport::Native)
+            .thinking()
+            .collect::<Vec<_>>();
+        if levels.is_empty() {
+            self.flash(format!("{model} reports no thinking levels"));
+            return;
+        }
+        let next = levels
+            .iter()
+            .position(|level| *level == thinking)
+            .map_or_else(
+                || model.default_thinking(),
+                |index| levels[(index + 1) % levels.len()],
+            );
+        self.request_switch(model, next, tier, route);
+        self.flash(if self.pending_switch.is_some() {
+            format!("thinking: {next} after this turn · ctrl+t cycles")
+        } else {
+            format!("thinking: {next} · ctrl+t cycles")
+        });
+    }
+
+    fn steer_waits(&self) -> bool {
+        self.composer.is_empty()
+            && !self.composer.history().is_browsing()
+            && self
+                .recallable()
+                .is_some_and(|item| item.kind == QueueKind::Steer)
+    }
+
+    fn command_popup_key(&mut self, key: KeyEvent) -> bool {
+        let code = match key.code {
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Up,
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Down,
+            code @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
+                if key.modifiers.is_empty() =>
+            {
+                code
+            }
+            _ => return false,
+        };
         let Some(crate::commands::Popup::Choices {
             mut candidates,
             selected,
@@ -2340,16 +2527,22 @@ impl App {
         else {
             return false;
         };
-        match (key.code, selected) {
+        match (code, selected) {
             (KeyCode::Up | KeyCode::Down, _) if !self.composer.history().is_browsing() => {
                 let count = candidates.len();
-                let index = match (selected, key.code == KeyCode::Down) {
+                let index = match (selected, code == KeyCode::Down) {
                     (Some(index), true) => (index + 1) % count,
                     (Some(index), false) => (index + count - 1) % count,
                     (None, true) => 0,
                     (None, false) => count - 1,
                 };
                 self.choose_command(&candidates[index]);
+                true
+            }
+            (KeyCode::Tab, None) => {
+                if !self.complete_agent_argument() {
+                    self.composer.set_text(candidates.swap_remove(0).completion);
+                }
                 true
             }
             (KeyCode::Tab, Some(index)) => {
@@ -2363,6 +2556,10 @@ impl App {
                     .completion
                     .trim_end()
                     .to_owned();
+                if crate::commands::needs_argument(&text) {
+                    self.composer.set_text(format!("{text} "));
+                    return true;
+                }
                 drop(self.composer.take());
                 self.composer.history_mut().push(text.clone());
                 self.quit_armed = None;
@@ -2703,6 +2900,9 @@ impl App {
                 }
                 Err(error) => self.notice(NoticeLevel::Error, error.to_string()),
             },
+            "fast" if argument == "on" => self.switch_tier(ServiceTier::Fast),
+            "fast" if argument == "off" => self.switch_tier(ServiceTier::Standard),
+            "ultrafast" => self.ultrafast(argument),
             "fast" | "tier" => {
                 let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
                 let tiers = capabilities.service_tiers().collect::<Vec<_>>();
@@ -2729,13 +2929,17 @@ impl App {
             "split" => self.split_side(),
             "close" => self.close_side(),
             "zoom" => self.zoom_pane(),
-            "login" => self.login(argument),
+            "login" | "provider" if argument.is_empty() => self.open_login(),
+            "login" | "provider" => self.login(argument),
+            "mcp" if matches!(argument, "" | "list") => self.mcp_servers(),
             "fund" => self.fund(argument),
             "default" | "defaults" => self.save_defaults(argument),
             "account" => self.account(),
             "pass" => self.pass(argument),
             "resume" | "sessions" => self.open_session_picker(),
             "new" | "clear" => self.new_session(),
+            "reset" => self.reset_session(),
+            "fork" => self.open_rewind(),
             "agents" => self.agents_command(argument),
             name if self
                 .host
@@ -2749,31 +2953,11 @@ impl App {
             "stop" | "stop-agent" => self.stop_command(Scope::Main, argument),
             "compact" => self.compact(),
             "runner" => self.runner_command(argument),
-            "session" | "status" => {
-                let session = self.session_id().unwrap_or_else(|| "not started".into());
-                let store = if self.host.config.store.is_some() {
-                    "durable"
-                } else {
-                    "ephemeral"
-                };
-                let remote = self.runner_status();
-                let route = self
-                    .host
-                    .config
-                    .gateway
-                    .as_ref()
-                    .map_or_else(String::new, |gateway| format!(" · {}", gateway.describe()));
-                self.notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "session {session} ({store}) · {} · thinking {} · {} · {} · {remote}{route}",
-                        self.route.label(&self.model),
-                        self.thinking,
-                        self.tier.as_str(),
-                        self.host.config.workspace.display()
-                    ),
-                );
-            }
+            "session" | "status" => self.status_report(),
+            "stats" => self.slash.terminal = Some(crate::slash::TerminalRequest::Stats),
+            "version" => self.version(),
+            "sound" => self.sound(argument),
+            "statusline" => self.statusline(argument),
             "id" => match self.session_id() {
                 Some(session) => {
                     self.notice(NoticeLevel::Info, format!("session {session}"));
@@ -2787,22 +2971,29 @@ impl App {
             "theme" if argument.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(argument),
             "copy" => self.copy_last_reply(),
-            "context" => self.context_report(),
+            "context" | "usage" => self.context_report(),
             "skills" | "skill" => self.open_skills(),
-            "image" | "paste" => self.paste_image(),
-            "detach" => {
-                let count = self.attachments.len();
-                self.attachments.clear();
-                self.flash(format!("removed {count} attachment(s)"));
-            }
+            "image" | "img" => self.attach_image(argument),
+            "paste" => self.paste_image(),
+            "images" => self.images(argument),
+            "detach" => self.images("clear"),
             "mouse" => self.toggle_mouse = true,
-            "help" | "keys" | "?" => self.overlay = Some(Overlay::Help),
+            "help" => self.open_help(),
+            "keys" | "?" => self.overlay = Some(Overlay::Help(0)),
             "quit" | "exit" | "q" => self.quit = true,
             "reload" | "restart" => self.request_reload(true),
-            other => self.notice(
-                NoticeLevel::Warning,
-                format!("unknown command /{other}; try /help"),
-            ),
+            other => {
+                let extra = self.host.config.clients.panel_command();
+                self.notice(
+                    NoticeLevel::Warning,
+                    match crate::commands::closest(other, extra) {
+                        Some(command) => {
+                            format!("unknown command /{other}; did you mean {command}?")
+                        }
+                        None => format!("unknown command /{other}; try /help"),
+                    },
+                );
+            }
         }
     }
 
@@ -3012,16 +3203,46 @@ impl App {
 
     fn overlay_key(&mut self, key: KeyEvent) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "overlay_key", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            self.close_overlay();
+            return;
+        }
+        let toggled = match (&self.overlay, key.code) {
+            (
+                Some(
+                    Overlay::Picker(
+                        PickerPurpose::Model(_)
+                        | PickerPurpose::Thinking(..)
+                        | PickerPurpose::Tier(..),
+                        _,
+                    )
+                    | Overlay::Dial { .. },
+                ),
+                KeyCode::Char('p'),
+            )
+            | (Some(Overlay::Picker(PickerPurpose::Agents(_), _)), KeyCode::Char('x')) => control,
+            _ => false,
+        };
+        if toggled {
+            self.overlay = None;
+            return;
+        }
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         let action = match overlay {
-            Overlay::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1)
-                ) {
-                    self.overlay = None;
+            Overlay::Help(section) => {
+                let sections = crate::help::SECTIONS.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
+                        self.overlay = None;
+                    }
+                    KeyCode::Tab | KeyCode::Right => *section = (*section + 1) % sections,
+                    KeyCode::BackTab | KeyCode::Left => {
+                        *section = (*section + sections - 1) % sections;
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -3055,17 +3276,7 @@ impl App {
             Overlay::Picker(_, picker) => picker.handle_key(key),
         };
         match action {
-            PickerAction::Cancelled => {
-                let Some(Overlay::Picker(purpose, _)) = self.overlay.take() else {
-                    return;
-                };
-                if matches!(purpose, PickerPurpose::Session(_))
-                    && self.agent.is_none()
-                    && !self.starting
-                {
-                    self.quit = true;
-                }
-            }
+            PickerAction::Cancelled => self.close_overlay(),
             PickerAction::Selected(index) => {
                 let Some(Overlay::Picker(purpose, picker)) = self.overlay.take() else {
                     return;
@@ -3073,6 +3284,15 @@ impl App {
                 self.picked(purpose, &picker, index);
             }
             PickerAction::Changed | PickerAction::Ignored => {}
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if let Some(Overlay::Picker(PickerPurpose::Session(_), _)) = self.overlay.take()
+            && self.agent.is_none()
+            && !self.starting
+        {
+            self.quit = true;
         }
     }
 
@@ -3196,6 +3416,18 @@ impl App {
             PickerPurpose::Rewind(rewinds) => {
                 if let Some(rewind) = rewinds.get(index) {
                     self.rewind(rewind.clone());
+                }
+            }
+            PickerPurpose::Help(entries) => {
+                if let Some(Some(entry)) = entries.get(index) {
+                    self.help_picked(entry);
+                }
+            }
+            PickerPurpose::StatusLine => self.statusline_picked(index),
+            PickerPurpose::Login => self.login_picked(index),
+            PickerPurpose::Agents(ids) => {
+                if let Some(id) = ids.get(index) {
+                    self.switch_agent(*id);
                 }
             }
             PickerPurpose::Recent(entries) => {

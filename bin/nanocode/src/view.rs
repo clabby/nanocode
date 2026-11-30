@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use nanocode::subagents::AgentId;
 use nanocode_observability::TUI_TARGET;
 use nanocode_tui::{
-    keybindings::{self, Binding},
-    spinner::{self, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
+    keybindings,
+    spinner::{self, LABEL_TICK, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
     terminal::Canvas,
     theme::Theme,
     transcript::Transcript,
@@ -20,169 +20,11 @@ use nanocode_tui::{
 use crate::{
     app::{App, Overlay, TurnState},
     commands::Popup,
+    extras::Mention,
     focus::{Scope, SubagentView},
 };
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
-
-pub const BINDINGS: [Binding; 39] = [
-    Binding {
-        keys: "enter",
-        action: "send · steer into the running turn",
-    },
-    Binding {
-        keys: "tab",
-        action: "queue a follow-up for after the running turn",
-    },
-    Binding {
-        keys: "tab on empty prompt",
-        action: "take back the latest queued or steer message to edit",
-    },
-    Binding {
-        keys: "enter on empty prompt",
-        action: "steer the latest queued message into the running turn",
-    },
-    Binding {
-        keys: "shift+enter / ctrl+j",
-        action: "insert a newline",
-    },
-    Binding {
-        keys: "esc esc",
-        action: "interrupt the running turn",
-    },
-    Binding {
-        keys: "esc esc on empty prompt",
-        action: "rewind: fork the session before an earlier prompt and edit it",
-    },
-    Binding {
-        keys: "f2",
-        action: "focus the next subagent; past the last returns to the main thread",
-    },
-    Binding {
-        keys: "alt+u / alt+up",
-        action: "take back the latest queued or steer message",
-    },
-    Binding {
-        keys: "/command",
-        action: "commands: up / down selects, tab completes, enter runs",
-    },
-    Binding {
-        keys: "@path",
-        action: "fuzzy file finder (tab/enter inserts)",
-    },
-    Binding {
-        keys: "!command",
-        action: "run a shell command locally",
-    },
-    Binding {
-        keys: "ctrl+v",
-        action: "attach an image from the clipboard",
-    },
-    Binding {
-        keys: "up / down",
-        action: "prompt history",
-    },
-    Binding {
-        keys: "ctrl+r",
-        action: "recent prompts",
-    },
-    Binding {
-        keys: "ctrl+g",
-        action: "edit the prompt in $EDITOR",
-    },
-    Binding {
-        keys: "ctrl+z",
-        action: "restore the cleared draft",
-    },
-    Binding {
-        keys: "ctrl+d",
-        action: "model picker",
-    },
-    Binding {
-        keys: "ctrl+s",
-        action: "thinking dial",
-    },
-    Binding {
-        keys: "ctrl+o",
-        action: "cycle tools and reasoning: collapsed → beautified → raw",
-    },
-    Binding {
-        keys: "/quiet",
-        action: "one line per reasoning step and tool call; failures keep their output",
-    },
-    Binding {
-        keys: "ctrl+t · /agents",
-        action: "toggle the tree of active subagents; /agents all lists finished ones too",
-    },
-    Binding {
-        keys: "/agent #id",
-        action: "focus a subagent, including finished ones; /agent alone returns",
-    },
-    Binding {
-        keys: "/stop [#id|role]",
-        action: "close a subagent and its children (not resumable); alone closes the focused one",
-    },
-    Binding {
-        keys: "pgup / pgdn · wheel",
-        action: "scroll the transcript",
-    },
-    Binding {
-        keys: "drag",
-        action: "select transcript rows (scrolls at the edges) · release copies them, as raw markdown where whole blocks are selected",
-    },
-    Binding {
-        keys: "click",
-        action: "open the link under the pointer",
-    },
-    Binding {
-        keys: "ctrl+home / ctrl+end",
-        action: "transcript top / follow",
-    },
-    Binding {
-        keys: "ctrl+l",
-        action: "redraw",
-    },
-    Binding {
-        keys: "ctrl+c",
-        action: "clear draft · twice to quit",
-    },
-    Binding {
-        keys: "/model /thinking /fast",
-        action: "harness, model, thinking, speed",
-    },
-    Binding {
-        keys: "/btw [question]",
-        action: "side pane: a forked side thread beside the chat",
-    },
-    Binding {
-        keys: "/btw agent #id · /btw stop #id",
-        action: "side pane: focus or close a subagent the side thread spawned; /btw agent alone returns",
-    },
-    Binding {
-        keys: "shift+tab · tab · click",
-        action: "switch chat and side pane; tab takes back queued messages first",
-    },
-    Binding {
-        keys: "/collapse /split /close /zoom",
-        action: "side pane: merge into its thread, open in a terminal pane, close, full width",
-    },
-    Binding {
-        keys: "/resume · /new",
-        action: "switch sessions",
-    },
-    Binding {
-        keys: "/theme /copy /context /skills",
-        action: "theme, copy reply, usage, skills",
-    },
-    Binding {
-        keys: "/runner",
-        action: "list, connect, listen, disconnect, stop-listening",
-    },
-    Binding {
-        keys: "F1 · /help",
-        action: "this help",
-    },
-];
 
 struct Animation {
     spinner: &'static str,
@@ -344,7 +186,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         };
         let mut lines = vec![Line::styled(
             format!(
-                "agents · {} running{interrupted}{finished} · /stop #id · ctrl+t to hide",
+                "agents · {} running{interrupted}{finished} · ctrl+x switches · /stop #id · alt+t hides",
                 app.tree.active()
             ),
             Style::default()
@@ -397,7 +239,13 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     }
     match &mut app.overlay {
         Some(Overlay::Picker(_, picker)) => picker.render(area, frame.buffer_mut(), &theme),
-        Some(Overlay::Help) => keybindings::render(&BINDINGS, area, frame.buffer_mut(), &theme),
+        Some(Overlay::Help(section)) => keybindings::render(
+            &crate::help::SECTIONS,
+            *section,
+            area,
+            frame.buffer_mut(),
+            &theme,
+        ),
         Some(Overlay::Dial { dial, .. }) => dial.render(area, frame.buffer_mut(), &theme),
         None => frame.selectable(inner),
     }
@@ -606,9 +454,17 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
     };
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
+    let (kind, keys) = match finder.mention {
+        Mention::File => (
+            "files",
+            "tab complete or open a folder · enter insert · esc close",
+        ),
+        Mention::Skill => ("skills", "tab/enter insert · esc close"),
+    };
     let mut all = vec![Line::styled(
         format!(
-            "  files matching @{} · {} of {} · tab/enter insert · esc close",
+            "  {kind} matching {}{} · {} of {} · {keys}",
+            finder.mention.sigil(),
             finder.finder.query(),
             finder.finder.matches(),
             finder.finder.len()
@@ -654,7 +510,7 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
                 .min(usize::from(transcript_area.height.saturating_sub(1)));
             let offset = selected.map_or(0, |index| (index + 1).saturating_sub(rows));
             let mut lines = vec![Line::styled(
-                "  ↑↓ select · tab complete · enter run",
+                "  ↑↓ or ctrl+k/j select · tab complete · enter run",
                 Style::default().fg(theme.muted()),
             )];
             lines.extend(
@@ -665,7 +521,7 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
                     .take(rows)
                     .map(|(index, candidate)| {
                         let chosen = selected == Some(index);
-                        let label = format!("{:<12}", candidate.label);
+                        let label = format!("{:<12} ", candidate.label);
                         let detail = nanocode_tui::unicode::ellipsize(
                             &candidate.detail,
                             width.saturating_sub(2 + nanocode_tui::unicode::width(&label)),
@@ -822,6 +678,50 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         );
     }
     match &app.turn {
+        TurnState::Running { .. } | TurnState::Starting(_) | TurnState::External(_)
+            if let Some(retry) = app.mapper.retry() =>
+        {
+            let wait = retry.at.saturating_duration_since(now);
+            let when = if wait.is_zero() {
+                "retrying now".to_owned()
+            } else {
+                let whole = Duration::from_secs(wait.as_secs());
+                let shown = if whole == wait {
+                    whole
+                } else {
+                    whole + LABEL_TICK
+                };
+                animation.until(Some(now + wait - (shown - LABEL_TICK)));
+                format!("retrying in {}", elapsed_label(shown))
+            };
+            let attempt = match retry.attempts {
+                Some(attempts) => format!("attempt {} of {attempts}", retry.attempt),
+                None => format!("attempt {}", retry.attempt),
+            };
+            let reason = match retry.reason.chars().next() {
+                Some(first) => format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    &retry.reason[first.len_utf8()..]
+                ),
+                None => "Request failed".to_owned(),
+            };
+            spinning(
+                Style::default().fg(theme.thinking_high()),
+                [
+                    Span::styled(
+                        reason,
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" ({when} · {attempt} · esc esc to interrupt)"),
+                        Style::default().fg(theme.muted()),
+                    ),
+                ],
+            )
+        }
         TurnState::Running { since, .. }
         | TurnState::Starting(since)
         | TurnState::External(since) => {
@@ -858,7 +758,11 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
             )],
         ),
         TurnState::Idle => Line::styled(
-            " F1 for keys · / for commands",
+            if app.agent_rows().is_empty() {
+                " F1 for keys · / for commands"
+            } else {
+                " F1 for keys · / for commands · ↓ or ctrl+x for agents"
+            },
             Style::default().fg(theme.muted()),
         ),
     }
@@ -913,7 +817,15 @@ fn footer(app: &App) -> Line<'static> {
             Style::default().fg(theme.thinking_medium()),
         ));
     }
-    if let Some(session) = app.session_id() {
+    if app.slash.statusline.context {
+        spans.push(Span::styled(
+            format!(" · {} context tokens", app.mapper.last_usage().input),
+            Style::default().fg(theme.muted()),
+        ));
+    }
+    if app.slash.statusline.session
+        && let Some(session) = app.session_id()
+    {
         let short = session
             .get(session.len().saturating_sub(8)..)
             .unwrap_or(&session)
@@ -936,12 +848,14 @@ fn footer(app: &App) -> Line<'static> {
             Style::default().fg(theme.muted()),
         ));
     }
-    spans.push(Span::styled(
-        format!(
-            " · {}",
-            nanocode_tui::format::shorten_home(&app.host.config.workspace)
-        ),
-        Style::default().fg(theme.muted()),
-    ));
+    if app.slash.statusline.workspace {
+        spans.push(Span::styled(
+            format!(
+                " · {}",
+                nanocode_tui::format::shorten_home(&app.host.config.workspace)
+            ),
+            Style::default().fg(theme.muted()),
+        ));
+    }
     Line::from(spans)
 }

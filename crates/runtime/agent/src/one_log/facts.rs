@@ -111,7 +111,10 @@ const fn point_of(fact: &StoredFact) -> Point {
 }
 
 fn tail_unseen(fold: &Fold, scope: &Scope, after: u64) -> bool {
-    scope.turns || fold.last_fact(&scope.state).is_some_and(|last| last > after)
+    scope.turns
+        || fold
+            .last_fact(&scope.state)
+            .is_some_and(|last| last > after)
 }
 
 fn unseen(fold: &Fold, scope: &Scope) -> u64 {

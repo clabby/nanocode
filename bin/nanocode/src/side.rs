@@ -20,8 +20,8 @@ use nanocode_tui::{
 
 use crate::{
     app::{
-        App, AppEvent, BtwUpdate, DIFF_PREVIEW_LINES, PendingTurn, QUIT_CONFIRMATION, Redraw,
-        TOOL_PREVIEW_LINES,
+        App, AppEvent, BtwUpdate, DIFF_PREVIEW_LINES, ESCAPE_INTERRUPT_WINDOW, PendingTurn,
+        QUIT_CONFIRMATION, Redraw, TOOL_PREVIEW_LINES,
     },
     events::EventMapper,
     focus::{Scope, SubagentView},
@@ -812,7 +812,7 @@ impl App {
         if self
             .panes
             .armed
-            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+            .is_some_and(|armed| armed.elapsed() < ESCAPE_INTERRUPT_WINDOW)
         {
             self.panes.armed = None;
             if let Some(id) = focus {
@@ -839,11 +839,14 @@ impl App {
             });
         } else {
             self.panes.armed = Some(Instant::now());
-            self.confirm(if focus.is_some() {
-                "press esc again to interrupt"
-            } else {
-                "press esc again to cancel the side turn"
-            });
+            self.confirm(
+                if focus.is_some() {
+                    "esc again to interrupt"
+                } else {
+                    "esc again to cancel the side turn"
+                },
+                ESCAPE_INTERRUPT_WINDOW,
+            );
         }
     }
 
@@ -857,7 +860,10 @@ impl App {
             self.close_side();
         } else {
             self.panes.armed = Some(Instant::now());
-            self.confirm("press ctrl+c again to close the side pane");
+            self.confirm(
+                "press ctrl+c again to close the side pane",
+                QUIT_CONFIRMATION,
+            );
         }
     }
 

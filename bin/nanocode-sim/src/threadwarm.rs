@@ -525,6 +525,9 @@ async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetche
         .map_err(|error| format!("the session does not load: {error}"))?;
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let read = host.meter.cost().since(before, 0);
+    let calls = host.meter.range_calls.load(Ordering::Relaxed) - calls;
+    let fetches = nanocode_turnlog::sim::fetches() - fetches;
+    assert!(calls <= read.calls, "every range call is a host read");
     let (decodes, decoded) = nanocode_turnlog::sim::linked_decodes();
     let mut kept = nanocode::turnlog::thread_scope_sim::kept_plain_bytes(&log);
     let mut loaded_heap = memory::Heap::count().live.saturating_sub(live);
@@ -568,8 +571,8 @@ async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetche
         loaded_heap,
         idle_heap,
         writers,
-        fetches: nanocode_turnlog::sim::fetches() - fetches,
-        calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
+        fetches,
+        calls,
         decodes,
         decoded,
         statements: read.calls,
