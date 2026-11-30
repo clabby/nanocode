@@ -55,6 +55,7 @@ pub enum ChildMutation {
     SettlesLazily,
     DeliveryFresh,
     CancelUnretried,
+    ConversationClaimed,
 }
 
 impl ChildMutation {
@@ -71,6 +72,7 @@ impl ChildMutation {
             "child-settles-lazily" => Some(Self::SettlesLazily),
             "child-delivery-fresh" => Some(Self::DeliveryFresh),
             "child-cancel-unretried" => Some(Self::CancelUnretried),
+            "child-conversation-claimed" => Some(Self::ConversationClaimed),
             _ => None,
         }
     }
@@ -89,10 +91,11 @@ impl ChildMutation {
             Self::SettlesLazily => "child-settles-lazily",
             Self::DeliveryFresh => "child-delivery-fresh",
             Self::CancelUnretried => "child-cancel-unretried",
+            Self::ConversationClaimed => "child-conversation-claimed",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -938,6 +941,10 @@ impl SimChildren {
                     })
                 })
                 .flatten();
+            let untasked = (label.is_empty() && !disk.children.contains_key(session)).then(|| {
+                format!("remote_task_lost: remote child {session}'s first turn {request} carries no task")
+            });
+            let respawned = respawned.or(untasked);
             let child = disk.children.entry(Arc::clone(session)).or_insert_with(|| {
                 let depth = number_after(prompt, " depth ").unwrap_or(0);
                 Child {
