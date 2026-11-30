@@ -120,7 +120,10 @@ impl<'a> Scanner<'a> {
             let used = self.walk(&joined, false);
             if used < carried {
                 joined.drain(..used);
-                assert!(chunk.len() < MARK_BYTES_MAX, "a short chunk leaves bytes carried");
+                assert!(
+                    chunk.len() < MARK_BYTES_MAX,
+                    "a short chunk leaves bytes carried"
+                );
                 self.carry = joined;
                 return;
             }
@@ -130,7 +133,10 @@ impl<'a> Scanner<'a> {
         }
         let rest = &chunk[from..];
         let used = self.walk(rest, false);
-        assert!(rest.len() - used < MARK_BYTES_MAX, "a walk carries less than one mark");
+        assert!(
+            rest.len() - used < MARK_BYTES_MAX,
+            "a walk carries less than one mark"
+        );
         self.carry.extend_from_slice(&rest[used..]);
     }
 
@@ -153,7 +159,9 @@ impl<'a> Scanner<'a> {
         while at < buffer.len() && (last || buffer.len() - at >= MARK_BYTES_MAX) {
             if !self.quoted
                 && self.item.is_some()
-                && let Some(mark) = CACHE_MARKS.iter().find(|mark| buffer[at..].starts_with(mark))
+                && let Some(mark) = CACHE_MARKS
+                    .iter()
+                    .find(|mark| buffer[at..].starts_with(mark))
             {
                 self.flush(&buffer[self.span_start..at]);
                 if let Some(item) = self.item.as_mut() {
@@ -198,7 +206,10 @@ impl<'a> Scanner<'a> {
                 item.hash.update(span);
             }
             (Target::Item, None) => {
-                assert!(span.is_empty(), "item bytes hash only while an item is open");
+                assert!(
+                    span.is_empty(),
+                    "item bytes hash only while an item is open"
+                );
             }
             (Target::Head, _) => {
                 self.head.update(span);

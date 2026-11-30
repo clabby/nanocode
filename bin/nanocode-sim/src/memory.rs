@@ -20,6 +20,7 @@ use nanocode::{
     durability::SessionStore,
     turnlog::{OneLog, Policy},
 };
+use nanocode_backend_antigravity::sim::Mutation as GeminiMutation;
 use nanocode_durability_core::{
     Fact, KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Value as FactValue,
     Versioned,
@@ -97,7 +98,10 @@ const PROFILES: &[Profile] = &[
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
+const THREAD_READS_HISTORY: &str = "thread_reads_history";
+const CONTENTS_COPIED: &str = "contents_copied";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static THREADS: AtomicBool = AtomicBool::new(false);
 
 type Opened<'a> = Pin<Box<dyn Future<Output = Result<nanocode::Agent, String>> + 'a>>;
 type Build = fn(&Arc<Model>, Option<SessionStore>, Tools) -> Result<Nanocode, String>;
@@ -156,6 +160,15 @@ pub const BACKENDS: &[Backend] = &[
         edits: &[],
         runtime: codex_runtime,
         spawn: codex_spawn,
+    },
+    Backend {
+        name: "gemini",
+        array: b"contents",
+        // The trajectory step in each request's labels.
+        volatile: &[b"labels"],
+        edits: &[],
+        runtime: gemini_runtime,
+        spawn: gemini_spawn,
     },
 ];
 
@@ -228,6 +241,7 @@ enum Verdict {
     Full,
     Retained,
     Limits,
+    Peak,
     Report,
     Measure,
 }
@@ -243,6 +257,7 @@ struct Case {
     reopen: Option<usize>,
     row_bytes: Option<u64>,
     released: bool,
+    threads: bool,
 }
 
 #[derive(Clone)]
@@ -259,6 +274,7 @@ impl Gated {
         let first = fields.next()?;
         let (combo, verdict) = match first.split_once('=') {
             Some((combo, "retained")) => (combo, Verdict::Retained),
+            Some((combo, "peak")) => (combo, Verdict::Peak),
             Some((combo, "report")) => (combo, Verdict::Report),
             Some((combo, "measure")) => (combo, Verdict::Measure),
             Some((combo, "limits")) => (combo, Verdict::Limits),
@@ -280,6 +296,7 @@ impl Gated {
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
+                ("threads", "on") => case.threads = true,
                 _ => return None,
             }
         }
@@ -307,7 +324,7 @@ impl Gated {
     fn gated(&self) -> bool {
         matches!(
             self.verdict,
-            Verdict::Full | Verdict::Retained | Verdict::Limits
+            Verdict::Full | Verdict::Retained | Verdict::Limits | Verdict::Peak
         )
     }
 
@@ -344,6 +361,8 @@ struct Options {
     verbose: bool,
     retained_k: f64,
     retained_m: usize,
+    threads: bool,
+    gemini_copies: bool,
 }
 
 impl Options {
@@ -373,6 +392,8 @@ impl Options {
             verbose: false,
             retained_k: RETAINED_PER_HISTORY_BYTE,
             retained_m: RETAINED_PER_MESSAGE_BYTES,
+            threads: false,
+            gemini_copies: false,
         }
     }
 
@@ -418,6 +439,7 @@ impl Options {
         self.rows_unsplit = mutation == MemoryMutation::RowsUnsplit;
         self.claude = mutation.claude();
         self.turnlog = mutation.turnlog();
+        self.gemini_copies = mutation == MemoryMutation::ContentsCopied;
         assert!(
             !(self.step_transient && self.budget_overrun),
             "one mutation sets at most one harness allocation"
@@ -446,6 +468,7 @@ impl Options {
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
+        options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
     }
@@ -514,6 +537,10 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         let suffix = if limited { "" } else { " (limits only)" };
         println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
         return limited;
+    }
+    if entry.is_some_and(|only| only.verdict == Verdict::Peak) && !Report::peak_gated(&breaches) {
+        println!("{line}  MEMORY {breaches_text} VIOLATION (peak only)");
+        return false;
     }
     println!("{line}  MEMORY {breaches_text} VIOLATION");
     options.gates_transient(entry) || breaches.iter().any(|breach| *breach != "TRANSIENT")
@@ -591,10 +618,12 @@ pub enum MemoryMutation {
     FirstTurnRehydrates,
     BufferRequestBody,
     ModelOutInline,
+    ThreadReadsHistory,
+    ContentsCopied,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -603,6 +632,8 @@ impl MemoryMutation {
         Self::FirstTurnRehydrates,
         Self::BufferRequestBody,
         Self::ModelOutInline,
+        Self::ThreadReadsHistory,
+        Self::ContentsCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -621,6 +652,8 @@ impl MemoryMutation {
             Self::FirstTurnRehydrates => "first_turn_rehydrates",
             Self::BufferRequestBody => "buffer_request_body",
             Self::ModelOutInline => MODEL_OUT_INLINE,
+            Self::ThreadReadsHistory => THREAD_READS_HISTORY,
+            Self::ContentsCopied => CONTENTS_COPIED,
         }
     }
 
@@ -642,12 +675,18 @@ impl MemoryMutation {
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
+            Self::ThreadReadsHistory => entry.case.threads,
+            Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
         }
     }
 
     const fn watched(self) -> &'static [&'static str] {
         match self {
-            Self::None | Self::StepTransientAlloc | Self::ModelOutInline => &[],
+            Self::None
+            | Self::StepTransientAlloc
+            | Self::ModelOutInline
+            | Self::ThreadReadsHistory
+            | Self::ContentsCopied => &[],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident | Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
@@ -661,10 +700,12 @@ impl MemoryMutation {
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
             | Self::RowsUnsplit
-            | Self::FactsResident => ClaudeMutation::None,
+            | Self::FactsResident
+            | Self::ContentsCopied => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
+            Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
         }
     }
 
@@ -677,7 +718,9 @@ impl MemoryMutation {
             | Self::BudgetOverrun
             | Self::RowsUnsplit
             | Self::BufferRequestBody
-            | Self::ModelOutInline => TurnLogMutation::None,
+            | Self::ModelOutInline
+            | Self::ThreadReadsHistory
+            | Self::ContentsCopied => TurnLogMutation::None,
         }
     }
 
@@ -734,8 +777,15 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     options.gate = true;
     options.gate_transient = entry.verdict == Verdict::Full;
     options.mutated(mutation);
-    options.stop_on_breach = mutation != MemoryMutation::None
-        && mutation != MemoryMutation::ModelOutInline;
+    // A thread's mutation fails a later turn rather than breaching a gate, and a peak-only combo
+    // breaches its retained bound from the start, so their runs go on.
+    options.stop_on_breach = !matches!(
+        mutation,
+        MemoryMutation::None
+            | MemoryMutation::ModelOutInline
+            | MemoryMutation::ThreadReadsHistory
+            | MemoryMutation::ContentsCopied
+    );
     options.watched = mutation.watched();
     options.only = vec![entry.clone()];
     Heap::start();
@@ -758,7 +808,11 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
         });
     }
     let breaches = report.breaches();
-    report.caught(&options).then(|| {
+    let caught = match entry.verdict {
+        Verdict::Peak => Report::peak_gated(&breaches),
+        _ => report.caught(&options),
+    };
+    caught.then(|| {
         format!(
             "memory {}: {} breached: peak {} B past limit {}, transient {} B",
             entry.combo,
@@ -862,8 +916,7 @@ impl References {
     fn wrong(self) -> Option<String> {
         if self.referred == 0 {
             return Some(
-                "a log session under a memory budget wrote no model output by reference"
-                    .to_owned(),
+                "a log session under a memory budget wrote no model output by reference".to_owned(),
             );
         }
         (self.blobbed > 0).then(|| {
@@ -905,6 +958,13 @@ impl Report {
         self.breaches()
             .iter()
             .any(|breach| options.watched.contains(breach))
+    }
+
+    /// Whether breaches hold one a peak-only combo gates: its peak, its wire prefix or a replay.
+    fn peak_gated(breaches: &[&str]) -> bool {
+        breaches
+            .iter()
+            .any(|breach| !matches!(*breach, "RETAINED" | "TRANSIENT"))
     }
 
     fn gating(&self, gate_transient: bool) -> bool {
@@ -1047,15 +1107,20 @@ async fn session(
         (true, None) => return Err("budget_overrun sizes from a budget".to_owned()),
     };
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
+    THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
     nanocode_turnlog::sim::mutate(options.turnlog);
     release_formats(options.released, options.budget.is_some());
+    if options.gemini_copies {
+        nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
+    }
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
     disk.remove();
     release_formats(false, false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
+    nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
     outcome
 }
 
@@ -1553,7 +1618,10 @@ impl Model {
         if self.replaying.load(Ordering::Acquire) {
             self.replayed.fetch_add(1, Ordering::AcqRel);
         }
-        self.observe(scanned);
+        // A thread's continuation carries only what is new, so its prefix says nothing.
+        if !scanned.continued {
+            self.observe(scanned);
+        }
         let turn = self.turn.load(Ordering::Acquire);
         let round = self.round.fetch_add(1, Ordering::AcqRel);
         let at = Round { turn, round };
@@ -1605,6 +1673,7 @@ impl Model {
             scan: scanner.finish(),
             bytes: body.len(),
             compacting: marker.is_some_and(|marker| marker.found),
+            continued: continues(body),
         }
     }
 
@@ -1615,6 +1684,7 @@ impl Model {
         let mut scanner = scan::Scanner::new(self.array, self.volatile, self.edits);
         let mut marker = self.marker();
         let mut bytes = 0_usize;
+        let mut tail = Vec::new();
         let mut chunks = body.open();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
@@ -1624,6 +1694,8 @@ impl Model {
                 marker.feed(&chunk);
             }
             bytes += chunk.len();
+            tail.extend_from_slice(&chunk);
+            tail.drain(..tail.len().saturating_sub(TAIL_BYTES));
         }
         assert_eq!(
             bytes as u64,
@@ -1634,6 +1706,7 @@ impl Model {
             scan: scanner.finish(),
             bytes,
             compacting: marker.is_some_and(|marker| marker.found),
+            continued: continues(&tail),
         })
     }
 
@@ -1671,6 +1744,7 @@ struct Scanned {
     scan: scan::Scan,
     bytes: usize,
     compacting: bool,
+    continued: bool,
 }
 
 struct Marker {
@@ -1718,6 +1792,16 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
         .filter(|(_, byte)| *byte == first)
         .any(|(at, _)| haystack.get(at..at + needle.len()) == Some(needle))
 }
+
+const TAIL_BYTES: usize = 1 << 10;
+
+fn continues(body: &[u8]) -> bool {
+    let tail = &body[body.len().saturating_sub(TAIL_BYTES)..];
+    tail.windows(CONTINUE_MARK.len())
+        .any(|window| window == CONTINUE_MARK)
+}
+
+const CONTINUE_MARK: &[u8] = b"\"previous_message_id\"";
 
 struct ClaudeWire(Arc<Model>);
 
@@ -1917,8 +2001,13 @@ pub(crate) fn claude_runtime(
     let client = ClaudeClient::messages_api(BASE_URL, "sk-sim", CONNECT_TIMEOUT, IDLE_TIMEOUT)
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
+    let threads = THREADS.load(Ordering::Acquire);
     builder(store, tools)
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .claude(
+            nanocode::ClaudeHarness::new(client)
+                .direct_tools_for(|_| true)
+                .configure(move |claude| Ok(claude.message_threads(threads))),
+        )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
 }
@@ -1967,6 +2056,87 @@ fn codex_spawn(runtime: &Nanocode, durable: bool) -> Opened<'_> {
             .spawn()
             .backend::<nanocode::Codex>()
             .model(nanocode::codex::Model::Luna);
+        let spawn = if durable {
+            spawn.session_id(SESSION)
+        } else {
+            spawn
+        };
+        let (agent, events) = spawn
+            .build()
+            .await
+            .map_err(|error| format!("spawn: {error}"))?;
+        drop(events);
+        Ok(agent)
+    })
+}
+
+struct GeminiWire(Arc<Model>);
+
+impl nanocode_http::layer::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> nanocode_http::layer::BoxFuture<
+        '_,
+        Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+    > {
+        Box::pin(async move {
+            let reply = self.0.reply(self.0.scanned(&request.body).await?);
+            drop(request);
+            let part = match reply {
+                Reply::Tool { input, .. } => {
+                    json!({"functionCall": {"name": TOOL, "args": input}})
+                }
+                Reply::Text { text, .. } => json!({"text": text}),
+            };
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": GEMINI_MODEL,
+            });
+            let sse = format!("data: {chunk}\n\n");
+            Ok(nanocode_http::layer::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+const GEMINI_MODEL: &str = "gemini-4-neon";
+
+fn gemini_runtime(
+    model: &Arc<Model>,
+    store: Option<SessionStore>,
+    tools: Tools,
+) -> Result<Nanocode, String> {
+    let harness = nanocode::antigravity::AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .endpoint(nanocode::antigravity::Endpoint {
+            base_url: "http://model.sim".to_owned(),
+            auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+            user_agent: "sim".to_owned(),
+            route: nanocode::antigravity::Route::GeminiApi,
+            notice: None,
+        })
+        .sender(Arc::new(GeminiWire(Arc::clone(model))))
+        .app_data(std::env::temp_dir().join("nanocode-sim-memory-gemini"));
+    nanocode::antigravity::GoogleBuilder::google(builder(store, tools), harness)
+        .for_backend::<crate::antigravitydurable::Gemini>()
+        .model(GEMINI_MODEL)
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))
+}
+
+fn gemini_spawn(runtime: &Nanocode, durable: bool) -> Opened<'_> {
+    Box::pin(async move {
+        let spawn = runtime
+            .spawn()
+            .backend::<crate::antigravitydurable::Gemini>()
+            .model(GEMINI_MODEL);
         let spawn = if durable {
             spawn.session_id(SESSION)
         } else {

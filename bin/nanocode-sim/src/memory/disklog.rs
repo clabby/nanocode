@@ -103,7 +103,11 @@ impl Files {
             }
         }
         let slots: Vec<Slot> = raw.chunks_exact(bytes(SLOT_BYTES)).map(decode).collect();
-        assert_eq!(slots.len() as u64, range.end - range.start, "one slot per seq");
+        assert_eq!(
+            slots.len() as u64,
+            range.end - range.start,
+            "one slot per seq"
+        );
         Ok(slots)
     }
 
@@ -134,7 +138,8 @@ impl Files {
         self.data
             .read_exact_at(&mut body, slot.offset)
             .map_err(|error| failed("row read", &error))?;
-        String::from_utf8(body).map_err(|error| StoreError::Backend(format!("disk log row: {error}")))
+        String::from_utf8(body)
+            .map_err(|error| StoreError::Backend(format!("disk log row: {error}")))
     }
 
     fn write(&self, tail: &mut Tail, seq: u64, body: &str) -> Result<(), StoreError> {
@@ -217,7 +222,10 @@ impl DiskLog {
                 rows.push((seq, files.body(slot)?));
             }
         }
-        assert!(rows.len() as u64 <= end - from, "a scan returns at most one row per seq");
+        assert!(
+            rows.len() as u64 <= end - from,
+            "a scan returns at most one row per seq"
+        );
         Ok(rows)
     }
 

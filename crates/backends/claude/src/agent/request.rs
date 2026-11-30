@@ -354,12 +354,43 @@ pub(super) fn request_response<'a>(
 
             let turn = match thread {
                 Some(thread) => {
+                    if crate::sim::mutated(crate::sim::Mutation::ThreadReadsHistory) {
+                        let encode = |message: &Message| {
+                            serde_json::to_string(message).map_err(ClaudeError::from)
+                        };
+                        for message in outgoing.iter() {
+                            drop(
+                                nanocode_backend_claude_client::WireMessage::encoded(
+                                    message, false, &encode,
+                                )
+                                .map_err(provider_error)?,
+                            );
+                        }
+                    }
                     let turn = thread
                         .read(|thread| thread.plan(&request, outgoing, nanocode_platform::now()))
                         .map_err(provider_error)?;
-                    client
-                        .attach_thread(&mut wire, &request, outgoing, &turn)
-                        .map_err(provider_error)?;
+                    // A continuation writes its new messages whole, so the ones only indexed
+                    // are read for it; a creation plans the conversation from its records.
+                    let loaded = match turn.mode() {
+                        ThreadMode::Continue => state
+                            .load_stored(turn.new_messages(outgoing))
+                            .await
+                            .map_err(|error| ResponseFailure {
+                                error,
+                                recovery: None,
+                            })?,
+                        _ => Vec::new(),
+                    };
+                    let attached = client.attach_thread(
+                        &mut wire,
+                        &request,
+                        outgoing,
+                        &turn,
+                        Some(&state.wire_cache),
+                    );
+                    State::unload_stored(loaded);
+                    attached.map_err(provider_error)?;
                     if let ThreadMode::Create(reason) = turn.mode() {
                         nanocode_trace::debug!(
                             target: "nanocode_claude",
