@@ -18,10 +18,12 @@ pub enum Mutation {
     CancelHoldKept,
     RestoreFailureCached,
     CapacityUntyped,
+    DeliveryFresh,
+    CancelUnretried,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -37,6 +39,8 @@ impl Mutation {
         Self::CancelHoldKept,
         Self::RestoreFailureCached,
         Self::CapacityUntyped,
+        Self::DeliveryFresh,
+        Self::CancelUnretried,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -56,6 +60,8 @@ impl Mutation {
             Self::CancelHoldKept => "subagents_cancel_hold_kept",
             Self::RestoreFailureCached => "subagents_restore_failure_cached",
             Self::CapacityUntyped => "subagents_capacity_untyped",
+            Self::DeliveryFresh => "subagents_delivery_fresh",
+            Self::CancelUnretried => "subagents_cancel_unretried",
         }
     }
 }

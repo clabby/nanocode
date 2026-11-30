@@ -53,6 +53,8 @@ pub enum ChildMutation {
     RegionSkipsClear,
     RespawnsFresh,
     SettlesLazily,
+    DeliveryFresh,
+    CancelUnretried,
 }
 
 impl ChildMutation {
@@ -67,6 +69,8 @@ impl ChildMutation {
             "region-skips-clear" => Some(Self::RegionSkipsClear),
             "child-respawns-fresh" => Some(Self::RespawnsFresh),
             "child-settles-lazily" => Some(Self::SettlesLazily),
+            "child-delivery-fresh" => Some(Self::DeliveryFresh),
+            "child-cancel-unretried" => Some(Self::CancelUnretried),
             _ => None,
         }
     }
@@ -83,10 +87,12 @@ impl ChildMutation {
             Self::RegionSkipsClear => "region-skips-clear",
             Self::RespawnsFresh => "child-respawns-fresh",
             Self::SettlesLazily => "child-settles-lazily",
+            Self::DeliveryFresh => "child-delivery-fresh",
+            Self::CancelUnretried => "child-cancel-unretried",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +192,7 @@ struct Child {
     aliases: BTreeMap<String, String>,
     received: Vec<String>,
     steers: BTreeSet<String>,
+    deliveries: BTreeMap<String, String>,
 }
 
 impl Child {
@@ -308,6 +315,23 @@ fn prompt_text(prompt: &Prompt) -> Result<String, NanocodeError> {
             capability: "remote_child_content_prompt",
         }),
     }
+}
+
+fn deliveries(prompt: &str, label: &str) -> Vec<String> {
+    let mut found: Vec<String> = prompt
+        .match_indices("Message ID: ")
+        .filter_map(|(at, marker)| {
+            let digits: String = prompt[at + marker.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            (!digits.is_empty()).then(|| format!("message {digits}"))
+        })
+        .collect();
+    if found.is_empty() && !label.is_empty() {
+        found.push(format!("task {label}"));
+    }
+    found
 }
 
 fn plan(seed: u64, label: &str, depth: u64) -> Vec<Step> {
@@ -954,6 +978,25 @@ impl SimChildren {
                 child.aliases.insert(running, request.to_owned());
                 return (Reply::Pending, true, respawned);
             }
+            let mut repeated = None;
+            if !known {
+                for delivery in deliveries(prompt, label) {
+                    match child.deliveries.get(&delivery) {
+                        Some(earlier) if earlier != request => {
+                            repeated = Some(format!(
+                                "remote_delivered_twice: {delivery} reached remote child {session} as turn {earlier} and again as turn {request}"
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.deliveries.insert(delivery, request.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(repeated) = repeated {
+                return (Reply::Pending, false, Some(repeated));
+            }
             if !known {
                 child.inputs.push(Input {
                     request: request.to_owned(),
@@ -1208,6 +1251,7 @@ impl ChildHost for Host {
                 return Err(NanocodeError::TurnNotSteerable);
             }
             let alive = children.live(|live| live.workers.contains_key(&session_id));
+            let mut repeated = None;
             let steered = alive
                 && children.disk.with(|disk| {
                     let Some(child) = disk.children.get_mut(&session_id) else {
@@ -1221,9 +1265,23 @@ impl ChildHost for Host {
                     {
                         return true;
                     }
+                    for delivery in deliveries(&text, "") {
+                        if let Some(earlier) = child.deliveries.get(&delivery) {
+                            repeated = Some(format!(
+                                "remote_delivered_twice: {delivery} reached remote child {session_id} as turn {earlier} and again as a steer of turn {request_id}"
+                            ));
+                        } else {
+                            child
+                                .deliveries
+                                .insert(delivery, format!("{request_id} (steer)"));
+                        }
+                    }
                     child.received.push(text.clone());
                     true
                 });
+            if let Some(repeated) = repeated {
+                children.world.wrong(repeated);
+            }
             children.world.trace(&format!(
                 "child {session_id} steer {request_id} id {id:?} -> {steered} {}",
                 short(&text)

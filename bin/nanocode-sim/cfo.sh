@@ -173,6 +173,9 @@ default_table='
 1 canary_fleet_swallow_unsent canary:250 --scenario hands --fleet 4 --mutation fleet_swallow_unsent
 1 canary_child_forgets_notice canary:100 --scenario runtime --children remote --mutation child-forgets-notice
 1 canary_child_respawns_fresh canary:400 --scenario runtime --children remote --mutation child-respawns-fresh
+1 canary_child_delivery_fresh canary:1000 --scenario runtime --children remote --mutation child-delivery-fresh
+1 runtime_kv_remote_pinned_cancel_lost pass --scenario runtime --store kv --children remote --seed 1754
+1 canary_child_cancel_unretried canary:1 --scenario runtime --store kv --children remote --mutation child-cancel-unretried --seed 1754
 1 canary_child_settles_lazily canary:100 --scenario runtime --children remote --mutation child-settles-lazily
 1 canary_hands_ack_before_store canary:100 --scenario hands --mutation ack_before_store
 1 canary_hands_skip_record canary:200 --scenario hands --mutation skip_record

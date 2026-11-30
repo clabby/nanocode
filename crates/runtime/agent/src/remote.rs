@@ -11,6 +11,7 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
 };
+use nanocode_subagents::sim::{Mutation, mutated};
 use nanocode_sync::{Atom, AtomMap};
 use nanocode_tool_contracts::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput};
 use serde_json::{Value, json, value::RawValue};
@@ -507,9 +508,33 @@ impl LifecycleBackend for RemoteBackend {
         let Some(request_id) = self.requests.get(&key.0) else {
             return Box::pin(async { Err(NanocodeError::TurnNotCancellable) });
         };
-        self.children
-            .host
-            .cancel(Arc::clone(&self.session_id), Some(request_id))
+        let children = Arc::clone(&self.children);
+        let requests = Arc::clone(&self.requests);
+        let session_id = Arc::clone(&self.session_id);
+        Box::pin(async move {
+            let mut attempt = 0_u32;
+            loop {
+                match children
+                    .host
+                    .cancel(Arc::clone(&session_id), Some(request_id.clone()))
+                    .await
+                {
+                    Err(NanocodeError::Backend { .. }) if requests.get(&key.0).is_none() => {
+                        return Ok(());
+                    }
+                    Err(error @ NanocodeError::Backend { .. })
+                        if children.contains(&session_id)
+                            && !mutated(Mutation::CancelUnretried) =>
+                    {
+                        attempt = attempt.saturating_add(1);
+                        let delay = nanocode_subagents::completion_retry_delay(attempt);
+                        nanocode_trace::warn!(%error, session_id = &*session_id, request_id, ?delay, "remote child did not take the cancel; retrying");
+                        nanocode_platform::sleep(delay).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {

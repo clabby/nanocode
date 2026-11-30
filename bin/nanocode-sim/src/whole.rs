@@ -1294,6 +1294,12 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if options.mutation == WireMutation::ReopenForgetsAgents {
         nanocode_board::sim::mutate(nanocode_board::sim::Mutation::ReopenForgetsAgents);
     }
+    if options.child_mutation == ChildMutation::DeliveryFresh {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DeliveryFresh);
+    }
+    if options.child_mutation == ChildMutation::CancelUnretried {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::CancelUnretried);
+    }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
         eprintln!("RUN seed {seed}");

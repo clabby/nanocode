@@ -11,6 +11,11 @@ pub(super) fn accept_delivery<'a>(
         if !command.wait_for_commit().await {
             return;
         }
+        if this.carried.contains(&command.message.id) {
+            this.admit_carried(command.message.id, command.response)
+                .await;
+            return;
+        }
         let steer = if priority == MessagePriority::Urgent && this.active.is_some() {
             match this.registry.upgrade() {
                 Some(registry) => {
@@ -26,12 +31,20 @@ pub(super) fn accept_delivery<'a>(
         if let Some(steer) = steer {
             let delegation = this.begin_delegation(command.message.id).await;
             let prompt = format!("{}\n\n{}", command.message.prompt(), completion_reminder());
+            let id = this
+                .agent
+                .as_ref()
+                .map(|agent| steer_id(agent.session_id(), command.message.id))
+                .unwrap_or_default();
             let result = this
                 .active
                 .as_ref()
                 .expect("steering requires an active turn")
                 .control
-                .steer(Prompt::new(prompt).with_instruction_revision(steer.revision()))
+                .steer_with_id(
+                    id,
+                    Prompt::new(prompt).with_instruction_revision(steer.revision()),
+                )
                 .await;
             if let Some(registry) = this.registry.upgrade() {
                 registry
@@ -40,6 +53,7 @@ pub(super) fn accept_delivery<'a>(
             }
             match result {
                 Ok(()) => {
+                    this.carried.insert(command.message.id);
                     this.admit(
                         command.message.id,
                         command.response,
@@ -71,10 +85,23 @@ pub(super) fn accept_delivery<'a>(
             let delegation = this.begin_delegation(command.message.id).await;
             let from_peers = from_peers(std::slice::from_ref(&command.message));
             match this
-                .start_turn(command.message.prompt(), capacity, from_peers, false)
+                .start_turn(
+                    command.message.prompt(),
+                    capacity,
+                    from_peers,
+                    Delivery::Messages(std::slice::from_ref(&command.message)),
+                )
                 .await
             {
                 Ok(Started::Prompt) => {
+                    this.admit(
+                        command.message.id,
+                        command.response,
+                        MessageDisposition::Started,
+                    )
+                    .await;
+                }
+                Ok(Started::RecoveryOnly) if this.carried.contains(&command.message.id) => {
                     this.admit(
                         command.message.id,
                         command.response,
@@ -113,9 +140,10 @@ pub(super) fn start_turn<'a>(
     prompt: String,
     capacity: TurnCapacity,
     from_peers: bool,
-    initial: bool,
+    delivery: Delivery<'a>,
 ) -> RegistryFuture<'a, std::io::Result<Started>> {
     Box::pin(async move {
+        let initial = matches!(delivery, Delivery::Task);
         if this.active.is_some() {
             return Err(std::io::Error::other(format!(
                 "agent {} is not idle",
@@ -132,13 +160,38 @@ pub(super) fn start_turn<'a>(
             .registry
             .upgrade()
             .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let session_id = this
+            .agent
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?
+            .session_id()
+            .to_owned();
+        let pending = registry
+            .pending_turn(&this.root_session_id, this.id, &session_id)
+            .await?;
+        // The pending turn may already carry some of what this delivery holds; only the rest
+        // is steered into it once it resumes.
+        let carried = pending
+            .as_ref()
+            .map(|(id, _)| Delivery::carried(id, &session_id))
+            .unwrap_or_default();
+        let (prompt, uncarried) = match delivery {
+            Delivery::Messages(messages) if !carried.is_empty() => {
+                let rest = messages
+                    .iter()
+                    .filter(|message| !carried.contains(&message.id))
+                    .map(AgentMessage::prompt)
+                    .collect::<Vec<_>>();
+                let count = rest.len();
+                (rest.join("\n\n"), count)
+            }
+            _ => (prompt, 1),
+        };
+        let pending_id = pending.as_ref().map(|(id, _)| id.clone());
         let agent = this
             .agent
             .as_ref()
             .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?;
-        let pending = registry
-            .pending_turn(&this.root_session_id, this.id, agent.session_id())
-            .await?;
         let pending = match pending {
             Some((id, input)) => Some((
                 id,
@@ -211,7 +264,11 @@ pub(super) fn start_turn<'a>(
                     Some(context) => context.prompt(prompt),
                     None => prompt,
                 };
-                nanocode_agent_core::PromptRequest::new(prompt)
+                let request = nanocode_agent_core::PromptRequest::new(prompt);
+                match crate::sim::mutated(crate::sim::Mutation::DeliveryFresh) {
+                    true => request,
+                    false => request.request_id(delivery.request_id(agent.session_id())),
+                }
             }
         };
         agent.set_parking(registry.hibernates() && !recovering);
@@ -249,6 +306,16 @@ pub(super) fn start_turn<'a>(
             result,
             _capacity: capacity,
         });
+        if let Some(pending_id) = &pending_id {
+            this.carry(pending_id, &session_id).await;
+        }
+        if recovery_request_id.is_some() && uncarried == 0 {
+            if let Delivery::Messages(messages) = delivery {
+                this.carried
+                    .extend(messages.iter().map(|message| message.id));
+            }
+            return Ok(Started::Prompt);
+        }
         if let Some(request_id) = recovery_request_id {
             let prompt = Prompt::new(prompt).with_instruction_revision(instruction_revision);
             let prompt = match &this.context {
@@ -261,12 +328,22 @@ pub(super) fn start_turn<'a>(
                 crate::durable::checkpoint_key(&encoded)
             );
             return match control.steer_with_id(message_id, prompt).await {
-                Ok(()) => Ok(Started::Prompt),
+                Ok(()) => {
+                    if let Delivery::Messages(messages) = delivery {
+                        this.carried
+                            .extend(messages.iter().map(|message| message.id));
+                    }
+                    Ok(Started::Prompt)
+                }
                 Err(NanocodeError::TurnNotSteerable | NanocodeError::TurnStopped) => {
                     Ok(Started::RecoveryOnly)
                 }
                 Err(error) => Err(std::io::Error::other(error)),
             };
+        }
+        if let Delivery::Messages(messages) = delivery {
+            this.carried
+                .extend(messages.iter().map(|message| message.id));
         }
         Ok(Started::Prompt)
     })
