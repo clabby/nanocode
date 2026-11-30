@@ -51,7 +51,7 @@ target/release/nanocode-sim --memory --only claude/reload --turns 150 --rounds 2
 bin/nanocode-sim/memory-mutations.sh                          # the mutations the check catches
 ```
 
-`nc-build check` (`scripts/check`) runs the combos listed in `bin/nanocode-sim/memory-gate.txt` with `--memory --memory-gate` beside the simulator's `--tidy` and `--machines` walks, so a breach in a listed combo fails the check. A combo is listed once it holds the invariant on master. A `combo=retained` line (also accepted by `--only`) gates retained and prefix only, for a combo whose load transient is still open: memo, reload and replay hydrate the whole checkpoint as one `Value` on open. `--memory-gate-retained` does the same for every combo.
+`nc-build check` (`scripts/check`) runs the combos listed in `bin/nanocode-sim/memory-gate.txt` with `--memory --memory-gate` beside the simulator's `--tidy` and `--machines` walks, so a breach in a listed combo fails the check. A combo is listed once it holds the invariant on master. A `combo=retained` line (also accepted by `--only`) gates retained and prefix only, for a combo whose load transient is still open: memo, reload and replay hydrate the whole checkpoint as one `Value` on open. A `combo=peak` line gates its peak and prefix only, for a combo whose retained and transient bounds are still open: `gemini/paged`, whose contents are parsed values rather than one owner JSON per message. `--memory-gate-retained` does the same for every combo.
 
 A gated line also carries `peak_bytes=N margin_bytes=M`. A step's peak is the largest live heap the counting allocator saw during it, with no baseline subtracted. A step whose peak passes `N + M` breaches `PEAK`.
 

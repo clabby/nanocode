@@ -119,7 +119,7 @@ pub(crate) fn transcript_items(contents: &[Content]) -> Vec<TranscriptItem> {
 pub(crate) fn prompt_messages(contents: &[Content]) -> Vec<PromptMessage> {
     let mut builder = TranscriptBuilder::default();
     for content in contents {
-        for part in &content.parts {
+        for part in content.parts.iter() {
             if part.is_thought() {
                 continue;
             }

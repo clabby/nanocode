@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
 
 use crate::json::{Json, write_sorted, write_text};
 use serde::{Deserialize, Serialize};
@@ -9,7 +12,7 @@ pub struct Content {
     #[serde(default)]
     pub role: String,
     #[serde(default)]
-    pub parts: Vec<Part>,
+    pub parts: Arc<Vec<Part>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -233,14 +236,14 @@ impl Content {
     pub fn user(parts: Vec<Part>) -> Self {
         Self {
             role: "user".to_owned(),
-            parts,
+            parts: Arc::new(parts),
         }
     }
 
     pub fn model(parts: Vec<Part>) -> Self {
         Self {
             role: "model".to_owned(),
-            parts,
+            parts: Arc::new(parts),
         }
     }
 
@@ -265,6 +268,16 @@ impl Content {
             part.write_json(out)?;
         }
         out.write_all(b"]}")
+    }
+
+    /// The parts, without copying them unless another content shares them.
+    pub fn into_parts(self) -> Vec<Part> {
+        Arc::unwrap_or_clone(self.parts)
+    }
+
+    /// The parts to change, copied first only if another content shares them.
+    pub fn parts_mut(&mut self) -> &mut Vec<Part> {
+        Arc::make_mut(&mut self.parts)
     }
 
     pub fn calls(&self) -> impl Iterator<Item = &FunctionCall> {

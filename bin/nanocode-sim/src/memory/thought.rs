@@ -67,7 +67,11 @@ fn words(bytes: usize, salt: u64, line: &mut u64, separator: char) -> String {
         *line += 1;
     }
     text.truncate(bytes);
-    assert_eq!(text.len(), bytes, "generated text is ASCII and fills its size");
+    assert_eq!(
+        text.len(),
+        bytes,
+        "generated text is ASCII and fills its size"
+    );
     text
 }
 
@@ -84,7 +88,13 @@ fn signature(bytes: usize, salt: u64) -> String {
 }
 
 impl Events {
-    pub(super) fn new(id: String, input_tokens: u64, sizes: Sizes, salt: u64, block: Block) -> Self {
+    pub(super) fn new(
+        id: String,
+        input_tokens: u64,
+        sizes: Sizes,
+        salt: u64,
+        block: Block,
+    ) -> Self {
         assert!(sizes.signature > 0, "a thinking block carries a signature");
         Self {
             id,
@@ -114,7 +124,10 @@ impl Events {
                     line: 0,
                 };
                 event("content_block_start", &block)
-                    + &delta(1, &json!({"type": "input_json_delta", "partial_json": prefix}))
+                    + &delta(
+                        1,
+                        &json!({"type": "input_json_delta", "partial_json": prefix}),
+                    )
             }
             Block::Text(text) => {
                 let block = json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}});
@@ -157,7 +170,12 @@ impl Events {
                 )
             }
             Phase::Thinking { left, mut line } => {
-                let text = words(left.min(DELTA_BYTES), self.salt ^ THINKING_SALT, &mut line, '\n');
+                let text = words(
+                    left.min(DELTA_BYTES),
+                    self.salt ^ THINKING_SALT,
+                    &mut line,
+                    '\n',
+                );
                 let left = left - text.len();
                 let thinking = json!({"type": "thinking_delta", "thinking": text});
                 (delta(0, &thinking), Phase::Thinking { left, line })

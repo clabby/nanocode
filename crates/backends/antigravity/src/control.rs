@@ -837,7 +837,7 @@ impl Inner {
                 if let Some(transcript) = state.transcript.as_mut() {
                     transcript.push(Content::user(parts.clone()));
                 }
-                last.parts.extend(parts);
+                last.parts_mut().extend(parts);
             }
             _ => state.push(Content::user(parts)),
         }
