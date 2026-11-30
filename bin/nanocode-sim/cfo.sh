@@ -542,6 +542,7 @@ default_table='
 1 canary_memory_budget_overrun canary:1:1 --scenario memory --mutation budget_overrun
 1 canary_memory_rows_unsplit canary:1:1 --scenario memory --mutation rows_unsplit
 1 canary_memory_buffer_request_body canary:1:1 --scenario memory --mutation buffer_request_body
+1 canary_memory_thread_reads_history canary:4:4 --scenario memory --mutation thread_reads_history
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
