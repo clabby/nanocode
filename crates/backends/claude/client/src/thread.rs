@@ -363,11 +363,6 @@ fn absorb<M: WireMessage>(
     message: &M,
 ) -> Result<(), ClaudeError> {
     let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
-    absorb_encoded(digest, &message.encoded(false, &encode)?);
+    digest.update(message.digests(&encode)?.sent().as_bytes());
     Ok(())
-}
-
-fn absorb_encoded(digest: &mut nanocode_digest::Blake3, encoded: &str) {
-    digest.update(&(encoded.len() as u64).to_le_bytes());
-    digest.update(encoded.as_bytes());
 }

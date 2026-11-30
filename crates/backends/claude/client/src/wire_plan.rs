@@ -408,14 +408,6 @@ impl Plan {
         self.whole.get_or_init(|| self.written())
     }
 
-    pub(crate) fn assembled(&self) -> Arc<String> {
-        Arc::new(
-            self.whole
-                .get()
-                .map_or_else(|| self.written(), String::clone),
-        )
-    }
-
     pub(crate) fn open(self: &Arc<Self>) -> impl Stream<Item = Result<Bytes, ClaudeError>> + use<> {
         let opening = Opening {
             plan: Arc::clone(self),

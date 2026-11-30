@@ -377,7 +377,7 @@ impl Inner {
             full.push('\n');
             let mut truncated = Vec::new();
             let mut short = content.clone();
-            for part in &mut short.parts {
+            for part in short.parts_mut() {
                 if let Some(text) = part.text.as_mut()
                     && text.len() > 2_000
                 {
@@ -491,6 +491,7 @@ impl Inner {
             &[],
             usize::MAX,
         )
+        .with_root_session_id(Some(self.config.lineage.root_session_id.as_str()))
         .with_turn_id(Some(&turn.id))
         .with_instruction_revision(revision)
         .with_host_context(host_context)
