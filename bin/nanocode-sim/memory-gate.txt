@@ -7,8 +7,9 @@
 # A step whose peak passes peak_bytes + margin_bytes breaches PEAK.
 # A line may set its own turns=, rounds=, profile= and rule=index (retained <= M x messages + C).
 # budget=BYTES runs log mode under SessionStore::with_memory_budget with the Claude formats and
-# model_out_refs released. --scenario memory runs a report line with a budget, judged on its wire
-# prefix and on writing its model outputs by reference.
+# model_out_refs released, and threads=on sends Claude's requests through message threads.
+# --scenario memory runs a report line with a budget, judged on its wire prefix and on writing its
+# model outputs by reference.
 # A combo=report line is not run by nc-build check; run it with --memory --only '<line>'.
 claude/paged peak_bytes=6282500 margin_bytes=6518
 claude/reload peak_bytes=6916761 margin_bytes=6518
@@ -20,3 +21,4 @@ codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/replay peak_bytes=22661256 margin_bytes=6518
 claude/log=report profile=thinking turns=45 rounds=10 rule=index peak_bytes=25165824 margin_bytes=0
 claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=25165824 margin_bytes=0
+claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 threads=on peak_bytes=25165824 margin_bytes=0

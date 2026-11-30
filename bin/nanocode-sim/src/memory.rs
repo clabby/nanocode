@@ -89,7 +89,9 @@ const PROFILES: &[Profile] = &[
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
+const THREAD_READS_HISTORY: &str = "thread_reads_history";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static THREADS: AtomicBool = AtomicBool::new(false);
 
 type Opened<'a> = Pin<Box<dyn Future<Output = Result<nanocode::Agent, String>> + 'a>>;
 type Build = fn(&Arc<Model>, Option<SessionStore>, Tools) -> Result<Nanocode, String>;
@@ -221,6 +223,7 @@ struct Case {
     profile: Option<&'static Profile>,
     rule: Rule,
     budget: Option<u64>,
+    threads: bool,
 }
 
 #[derive(Clone)]
@@ -252,6 +255,7 @@ impl Gated {
                 ("profile", name) => case.profile = Some(Profile::named(name)?),
                 ("rule", "index") => case.rule = Rule::Index,
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
+                ("threads", "on") => case.threads = true,
                 _ => return None,
             }
         }
@@ -301,6 +305,7 @@ struct Options {
     retained_k: f64,
     retained_m: usize,
     budget: Option<u64>,
+    threads: bool,
 }
 
 impl Options {
@@ -322,6 +327,7 @@ impl Options {
             retained_k: RETAINED_PER_HISTORY_BYTE,
             retained_m: RETAINED_PER_MESSAGE_BYTES,
             budget: None,
+            threads: false,
         }
     }
 
@@ -352,6 +358,7 @@ impl Options {
                 "--mutation" => match rest.next()?.as_str() {
                     STEP_TRANSIENT_ALLOC => options.step_transient = true,
                     MODEL_OUT_INLINE => options.claude = ClaudeMutation::ModelOutInline,
+                    THREAD_READS_HISTORY => options.claude = ClaudeMutation::ThreadReadsHistory,
                     _ => return None,
                 },
                 _ => return None,
@@ -378,6 +385,7 @@ impl Options {
             options.retained_k = 0.0;
         }
         options.budget = case.budget.or(options.budget);
+        options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
     }
@@ -493,10 +501,16 @@ pub enum MemoryMutation {
     None,
     StepTransientAlloc,
     ModelOutInline,
+    ThreadReadsHistory,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 3] = [Self::None, Self::StepTransientAlloc, Self::ModelOutInline];
+    const ALL: [Self; 4] = [
+        Self::None,
+        Self::StepTransientAlloc,
+        Self::ModelOutInline,
+        Self::ThreadReadsHistory,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
@@ -509,6 +523,7 @@ impl MemoryMutation {
             Self::None => "none",
             Self::StepTransientAlloc => STEP_TRANSIENT_ALLOC,
             Self::ModelOutInline => MODEL_OUT_INLINE,
+            Self::ThreadReadsHistory => THREAD_READS_HISTORY,
         }
     }
 
@@ -518,6 +533,7 @@ impl MemoryMutation {
             Self::None => gated || entry.case.budget.is_some(),
             Self::StepTransientAlloc => gated,
             Self::ModelOutInline => entry.case.budget.is_some(),
+            Self::ThreadReadsHistory => entry.case.threads,
         }
     }
 
@@ -525,6 +541,7 @@ impl MemoryMutation {
         match self {
             Self::None | Self::StepTransientAlloc => ClaudeMutation::None,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
+            Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
         }
     }
 
@@ -582,7 +599,11 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     options.gate_transient = entry.verdict == Verdict::Full;
     options.step_transient = mutation == MemoryMutation::StepTransientAlloc;
     options.claude = mutation.claude();
-    options.stop_on_breach = mutation != MemoryMutation::None;
+    // A thread's mutation fails a later turn, not a breach, so its run goes on.
+    options.stop_on_breach = !matches!(
+        mutation,
+        MemoryMutation::None | MemoryMutation::ThreadReadsHistory
+    );
     options.only = vec![entry.clone()];
     Heap::start();
     let report = match measure(backend, mode, &options, entry.peak) {
@@ -703,8 +724,7 @@ impl References {
     fn wrong(self) -> Option<String> {
         if self.referred == 0 {
             return Some(
-                "a log session under a memory budget wrote no model output by reference"
-                    .to_owned(),
+                "a log session under a memory budget wrote no model output by reference".to_owned(),
             );
         }
         (self.blobbed > 0).then(|| {
@@ -860,6 +880,7 @@ async fn session(
         (true, None) => return Err(format!("{STEP_TRANSIENT_ALLOC} sizes from a peak limit")),
     };
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
+    THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
@@ -1160,15 +1181,8 @@ struct Round {
 }
 
 enum Reply {
-    Tool {
-        id: String,
-        input: Value,
-        at: Round,
-    },
-    Text {
-        text: String,
-        at: Round,
-    },
+    Tool { id: String, input: Value, at: Round },
+    Text { text: String, at: Round },
 }
 
 impl Reply {
@@ -1288,7 +1302,10 @@ impl Model {
         if self.replaying.load(Ordering::Acquire) {
             self.replayed.fetch_add(1, Ordering::AcqRel);
         }
-        self.observe(scanned);
+        // A thread's continuation carries only what is new, so its prefix says nothing.
+        if !scanned.continued {
+            self.observe(scanned);
+        }
         let turn = self.turn.load(Ordering::Acquire);
         let round = self.round.fetch_add(1, Ordering::AcqRel);
         let at = Round { turn, round };
@@ -1330,6 +1347,7 @@ impl Model {
         Scanned {
             scan: scanner.finish(),
             bytes: body.len(),
+            continued: continues(body),
         }
     }
 
@@ -1339,21 +1357,29 @@ impl Model {
     ) -> Result<Scanned, nanocode_http::layer::Error> {
         let mut scanner = scan::Scanner::new(self.array, self.volatile, self.edits);
         let mut bytes = 0_usize;
+        let mut tail = Vec::new();
         let mut chunks = body.open();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
             self.dump(&chunk);
             scanner.feed(&chunk);
             bytes += chunk.len();
+            tail.extend_from_slice(&chunk);
+            tail.drain(..tail.len().saturating_sub(TAIL_BYTES));
         }
-        assert_eq!(bytes as u64, body.length(), "a request body yields its length");
+        assert_eq!(
+            bytes as u64,
+            body.length(),
+            "a request body yields its length"
+        );
         Ok(Scanned {
             scan: scanner.finish(),
             bytes,
+            continued: continues(&tail),
         })
     }
 
-    fn observe(&self, Scanned { scan, bytes }: Scanned) {
+    fn observe(&self, Scanned { scan, bytes, .. }: Scanned) {
         self.body.fetch_max(bytes, Ordering::AcqRel);
         self.largest.fetch_max(scan.largest, Ordering::AcqRel);
         let mut lengths = self.lengths.read(Vec::clone);
@@ -1383,7 +1409,18 @@ impl Model {
 struct Scanned {
     scan: scan::Scan,
     bytes: usize,
+    continued: bool,
 }
+
+const TAIL_BYTES: usize = 1 << 10;
+
+fn continues(body: &[u8]) -> bool {
+    let tail = &body[body.len().saturating_sub(TAIL_BYTES)..];
+    tail.windows(CONTINUE_MARK.len())
+        .any(|window| window == CONTINUE_MARK)
+}
+
+const CONTINUE_MARK: &[u8] = b"\"previous_message_id\"";
 
 struct ClaudeWire(Arc<Model>);
 
@@ -1459,7 +1496,12 @@ impl HttpTransport for ClaudeWire {
     }
 }
 
-fn thought_response(reply: Reply, number: u64, input_tokens: u64, sizes: thought::Sizes) -> HttpResponse {
+fn thought_response(
+    reply: Reply,
+    number: u64,
+    input_tokens: u64,
+    sizes: thought::Sizes,
+) -> HttpResponse {
     let Round { turn, round } = reply.at();
     let block = match reply {
         Reply::Tool { id, input, .. } => thought::Block::Tool { id, input },
@@ -1581,8 +1623,13 @@ pub(crate) fn claude_runtime(
     let client = ClaudeClient::messages_api(BASE_URL, "sk-sim", CONNECT_TIMEOUT, IDLE_TIMEOUT)
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
+    let threads = THREADS.load(Ordering::Acquire);
     builder(store, tools)
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .claude(
+            nanocode::ClaudeHarness::new(client)
+                .direct_tools_for(|_| true)
+                .configure(move |claude| Ok(claude.message_threads(threads))),
+        )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
 }
