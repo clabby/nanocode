@@ -650,29 +650,40 @@ impl Inner {
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
         let events = &turn.events;
         let mut resumed = recovering;
+        let subagent = self.config.lineage.origin == nanocode_agent_core::Origin::Subagent;
+        let releases = self.config.host_reinvokes_root && !subagent;
+        let holds = self.config.host_reinvokes_root && subagent;
         loop {
+            let answered = recovering
+                && matches!(state.phase(), Phase::Answered)
+                && turn.steers.get().is_empty();
             match state.phase() {
                 Phase::Calls => self.calls(state, turn, recovering).await?,
-                Phase::Answered if recovering && turn.steers.get().is_empty() => return Ok(()),
+                Phase::Answered if answered && !holds => return Ok(()),
                 Phase::Answered | Phase::Request => {}
             }
             recovering = false;
-            if state.prompt_tokens >= self.compaction_limit() {
-                self.compact(state, events).await?;
-                self.persist(state).await?;
+            if !answered {
+                if state.prompt_tokens >= self.compaction_limit() {
+                    self.compact(state, events).await?;
+                    self.persist(state).await?;
+                }
+                let binds = self.inject_steers(state, turn);
+                let called = self.reply(state, turn, &binds, !resumed).await?;
+                resumed = false;
+                turn.calls.store(state.progress.calls, Ordering::SeqCst);
+                if called || !turn.steers.get().is_empty() {
+                    continue;
+                }
             }
-            let binds = self.inject_steers(state, turn);
-            let called = self.reply(state, turn, &binds, !resumed).await?;
-            resumed = false;
-            turn.calls.store(state.progress.calls, Ordering::SeqCst);
-            if called || !turn.steers.get().is_empty() {
-                continue;
-            }
+            let waits = |pending: &crate::nanotools::Notices| {
+                !releases && (pending.busy || (holds && pending.unavailable))
+            };
             let mut pending = self.config.nano.notices(false).await;
-            if pending.notices.is_empty() && !pending.busy {
+            if pending.notices.is_empty() && !waits(&pending) {
                 return Ok(());
             }
-            while pending.notices.is_empty() && pending.busy && turn.steers.get().is_empty() {
+            while pending.notices.is_empty() && waits(&pending) && turn.steers.get().is_empty() {
                 pending = self.config.nano.notices(true).await;
             }
             self.finish_execution(state);
