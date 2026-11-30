@@ -179,7 +179,14 @@ impl State {
         if let Some(transcript) = self.transcript.as_mut() {
             transcript.push(content.clone());
         }
-        Arc::make_mut(&mut self.contents).push(content);
+        let contents = Arc::make_mut(&mut self.contents);
+        if crate::sim::mutated(crate::sim::Mutation::ContentsCopied) {
+            for content in contents.iter_mut() {
+                let parts = (*content.parts).clone();
+                content.parts = Arc::new(parts);
+            }
+        }
+        contents.push(content);
     }
 
     pub(crate) fn settle(&mut self) {

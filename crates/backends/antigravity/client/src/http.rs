@@ -1408,7 +1408,7 @@ fn absorb(reply: &mut Reply, response: GenerateResponse, chunks: &mut Vec<Part>)
     }
     for candidate in response.candidates.into_iter().take(1) {
         if let Some(content) = candidate.content {
-            chunks.extend(content.parts);
+            chunks.extend(content.into_parts());
         }
         if candidate.finish_reason.is_some() {
             reply.finish_reason = candidate.finish_reason;

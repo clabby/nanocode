@@ -538,6 +538,7 @@ default_table='
 1 canary_formats_parts_snapshotted canary:32 --scenario formats --mutation parts_snapshotted
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline
+1 canary_memory_contents_copied canary:2:2 --scenario memory --mutation contents_copied
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
