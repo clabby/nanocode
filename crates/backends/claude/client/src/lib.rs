@@ -2654,12 +2654,16 @@ impl ClaudeClient {
         .legacy_durable_input()
     }
 
+    /// Gives wire the body turn sends: the whole conversation to create a thread, planned from
+    /// stored records through cache when it plans bodies, or only the new messages to continue
+    /// one, which the caller has loaded.
     pub fn attach_thread<M: WireMessage>(
         &self,
         wire: &mut PreparedWire,
         head: &MessagesRequest,
         messages: &[M],
         turn: &ThreadTurn,
+        cache: Option<&WireCache>,
     ) -> Result<(), ClaudeError> {
         let Some(param) = turn.param() else {
             wire.thread = None;
@@ -2673,17 +2677,17 @@ impl ClaudeClient {
         let metadata = self
             .subscription_identity
             .api_metadata(&self.subscription_session)?;
+        let cache = cache.filter(|_| matches!(param, ThreadParam::Create));
         wire.thread = Some(
             api_body(
                 head,
                 turn.new_messages(messages),
                 wire.streaming,
                 Some(param),
-                None,
+                cache,
                 &metadata,
             )?
-            .body
-            .shared(),
+            .body,
         );
         Ok(())
     }
@@ -3289,7 +3293,7 @@ pub struct PreparedWire {
     system: Option<Encoding>,
     tools: Option<Encoding>,
     digests: Option<(nanocode_digest::Hash, nanocode_digest::Hash)>,
-    thread: Option<Arc<String>>,
+    thread: Option<WireBytes>,
     subscription: bool,
     streaming: bool,
     agent: bool,
@@ -3322,13 +3326,6 @@ impl WireBytes {
         match self {
             Self::Whole(body) => body,
             Self::Plan(plan) => plan.whole(),
-        }
-    }
-
-    fn shared(&self) -> Arc<String> {
-        match self {
-            Self::Whole(body) => Arc::clone(body),
-            Self::Plan(plan) => plan.assembled(),
         }
     }
 }
@@ -3370,17 +3367,14 @@ impl PreparedWire {
     }
 
     pub fn sent_body(&self) -> &str {
-        self.thread
-            .as_deref()
-            .map_or_else(|| self.body.whole(), String::as_str)
+        self.thread.as_ref().unwrap_or(&self.body).whole()
     }
 
     #[must_use]
     pub fn request_body(&self) -> transport::layer::RequestBody {
-        let body = match (&self.thread, &self.body) {
-            (Some(thread), _) => Arc::clone(thread),
-            (None, WireBytes::Whole(body)) => Arc::clone(body),
-            (None, WireBytes::Plan(plan)) => {
+        let body = match self.thread.as_ref().unwrap_or(&self.body) {
+            WireBytes::Whole(body) => Arc::clone(body),
+            WireBytes::Plan(plan) => {
                 return transport::layer::RequestBody::shared(Arc::new(wire_plan::Source::from(
                     Arc::clone(plan),
                 )));
@@ -3785,7 +3779,9 @@ fn api_body<M: WireMessage>(
         tools_raw.map_or("", |_| ","),
         &rest[1..],
     ];
-    let cache = cache.filter(|_| streaming && thread.is_none());
+    // A thread's continuation carries only the new messages, which no cache's layout describes.
+    let cache =
+        cache.filter(|_| streaming && !matches!(thread, Some(ThreadParam::Continue { .. })));
     if let Some(cache) = cache.filter(|cache| cache.plans()) {
         let head = [fields, system_raw.map_or("", |_| SYSTEM)].concat();
         let middle = ["],", &tail[..4].concat()].concat();

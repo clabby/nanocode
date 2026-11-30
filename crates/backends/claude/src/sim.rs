@@ -20,6 +20,7 @@ pub enum Mutation {
     IndexHoldsPayload,
     ModelOutInline,
     CodeOnlyToolsStayStatic,
+    ThreadReadsHistory,
     IdentifiedRefused,
     FormatUnreleasedDefault,
     RecordReadUnreserved,

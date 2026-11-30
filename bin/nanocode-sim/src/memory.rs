@@ -99,7 +99,9 @@ const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
 const CONTENTS_COPIED: &str = "contents_copied";
+const THREAD_READS_HISTORY: &str = "thread_reads_history";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static THREADS: AtomicBool = AtomicBool::new(false);
 
 type Opened<'a> = Pin<Box<dyn Future<Output = Result<nanocode::Agent, String>> + 'a>>;
 type Build = fn(&Arc<Model>, Option<SessionStore>, Tools) -> Result<Nanocode, String>;
@@ -255,6 +257,7 @@ struct Case {
     reopen: Option<usize>,
     row_bytes: Option<u64>,
     released: bool,
+    threads: bool,
 }
 
 #[derive(Clone)]
@@ -293,6 +296,7 @@ impl Gated {
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
+                ("threads", "on") => case.threads = true,
                 _ => return None,
             }
         }
@@ -358,6 +362,7 @@ struct Options {
     retained_k: f64,
     retained_m: usize,
     gemini_copies: bool,
+    threads: bool,
 }
 
 impl Options {
@@ -388,6 +393,7 @@ impl Options {
             retained_k: RETAINED_PER_HISTORY_BYTE,
             retained_m: RETAINED_PER_MESSAGE_BYTES,
             gemini_copies: false,
+            threads: false,
         }
     }
 
@@ -462,6 +468,7 @@ impl Options {
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
+        options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
     }
@@ -612,13 +619,14 @@ pub enum MemoryMutation {
     BufferRequestBody,
     ModelOutInline,
     ContentsCopied,
+    ThreadReadsHistory,
     ReadRowsHeld,
     PlainsUnshared,
     RecordReadUnreserved,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -628,6 +636,7 @@ impl MemoryMutation {
         Self::BufferRequestBody,
         Self::ModelOutInline,
         Self::ContentsCopied,
+        Self::ThreadReadsHistory,
         Self::ReadRowsHeld,
         Self::PlainsUnshared,
         Self::RecordReadUnreserved,
@@ -650,6 +659,7 @@ impl MemoryMutation {
             Self::BufferRequestBody => "buffer_request_body",
             Self::ModelOutInline => MODEL_OUT_INLINE,
             Self::ContentsCopied => CONTENTS_COPIED,
+            Self::ThreadReadsHistory => THREAD_READS_HISTORY,
             Self::ReadRowsHeld => "read_rows_held",
             Self::PlainsUnshared => "plains_unshared",
             Self::RecordReadUnreserved => "record_read_unreserved",
@@ -675,6 +685,7 @@ impl MemoryMutation {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
             Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
+            Self::ThreadReadsHistory => entry.case.threads,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
             }
@@ -686,7 +697,8 @@ impl MemoryMutation {
             Self::None
             | Self::StepTransientAlloc
             | Self::ModelOutInline
-            | Self::ContentsCopied => &[],
+            | Self::ContentsCopied
+            | Self::ThreadReadsHistory => &[],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident | Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
@@ -708,6 +720,7 @@ impl MemoryMutation {
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
+            Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
             Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
@@ -726,6 +739,7 @@ impl MemoryMutation {
             | Self::BufferRequestBody
             | Self::ModelOutInline
             | Self::ContentsCopied
+            | Self::ThreadReadsHistory
             | Self::RecordReadUnreserved => TurnLogMutation::None,
         }
     }
@@ -783,10 +797,14 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     options.gate = true;
     options.gate_transient = entry.verdict == Verdict::Full;
     options.mutated(mutation);
-    // A peak-only combo breaches its retained bound from the start, so its run goes on.
+    // A peak-only combo breaches its retained bound from the start, and a thread's mutation
+    // fails a later turn rather than breaching a gate, so their runs go on.
     options.stop_on_breach = !matches!(
         mutation,
-        MemoryMutation::None | MemoryMutation::ModelOutInline | MemoryMutation::ContentsCopied
+        MemoryMutation::None
+            | MemoryMutation::ModelOutInline
+            | MemoryMutation::ContentsCopied
+            | MemoryMutation::ThreadReadsHistory
     );
     options.watched = mutation.watched();
     options.only = vec![entry.clone()];
@@ -1109,6 +1127,7 @@ async fn session(
         (true, None) => return Err("budget_overrun sizes from a budget".to_owned()),
     };
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
+    THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
     nanocode_turnlog::sim::mutate(options.turnlog);
     release_formats(options.released, options.budget.is_some());
@@ -1619,7 +1638,10 @@ impl Model {
         if self.replaying.load(Ordering::Acquire) {
             self.replayed.fetch_add(1, Ordering::AcqRel);
         }
-        self.observe(scanned);
+        // A thread's continuation carries only what is new, so its prefix says nothing.
+        if !scanned.continued {
+            self.observe(scanned);
+        }
         let turn = self.turn.load(Ordering::Acquire);
         let round = self.round.fetch_add(1, Ordering::AcqRel);
         let at = Round { turn, round };
@@ -1671,6 +1693,7 @@ impl Model {
             scan: scanner.finish(),
             bytes: body.len(),
             compacting: marker.is_some_and(|marker| marker.found),
+            continued: continues(body),
         }
     }
 
@@ -1681,6 +1704,7 @@ impl Model {
         let mut scanner = scan::Scanner::new(self.array, self.volatile, self.edits);
         let mut marker = self.marker();
         let mut bytes = 0_usize;
+        let mut tail = Vec::new();
         let mut chunks = body.open();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
@@ -1690,6 +1714,8 @@ impl Model {
                 marker.feed(&chunk);
             }
             bytes += chunk.len();
+            tail.extend_from_slice(&chunk);
+            tail.drain(..tail.len().saturating_sub(TAIL_BYTES));
         }
         assert_eq!(
             bytes as u64,
@@ -1700,6 +1726,7 @@ impl Model {
             scan: scanner.finish(),
             bytes,
             compacting: marker.is_some_and(|marker| marker.found),
+            continued: continues(&tail),
         })
     }
 
@@ -1737,6 +1764,7 @@ struct Scanned {
     scan: scan::Scan,
     bytes: usize,
     compacting: bool,
+    continued: bool,
 }
 
 struct Marker {
@@ -1784,6 +1812,16 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
         .filter(|(_, byte)| *byte == first)
         .any(|(at, _)| haystack.get(at..at + needle.len()) == Some(needle))
 }
+
+const TAIL_BYTES: usize = 1 << 10;
+
+fn continues(body: &[u8]) -> bool {
+    let tail = &body[body.len().saturating_sub(TAIL_BYTES)..];
+    tail.windows(CONTINUE_MARK.len())
+        .any(|window| window == CONTINUE_MARK)
+}
+
+const CONTINUE_MARK: &[u8] = b"\"previous_message_id\"";
 
 struct ClaudeWire(Arc<Model>);
 
@@ -1983,8 +2021,13 @@ pub(crate) fn claude_runtime(
     let client = ClaudeClient::messages_api(BASE_URL, "sk-sim", CONNECT_TIMEOUT, IDLE_TIMEOUT)
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
+    let threads = THREADS.load(Ordering::Acquire);
     builder(store, tools)
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .claude(
+            nanocode::ClaudeHarness::new(client)
+                .direct_tools_for(|_| true)
+                .configure(move |claude| Ok(claude.message_threads(threads))),
+        )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
 }

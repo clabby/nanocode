@@ -8,6 +8,7 @@
 # A line may set its own turns=, rounds=, profile= and rule=index (retained <= M x messages + C).
 # budget=BYTES gives the session store Budget::bounded(BYTES), releases the Claude formats and
 # model_out_refs, and gates the peak at BYTES. In log mode the outputs must be written by reference.
+# threads=on sends Claude's requests through message threads.
 # --scenario memory runs each report line with a budget, judged on its wire prefix and its references.
 # reopen_bytes=N gates the heap of each reopen (mode warm) at N and flat within 2x; row_bytes=N is the
 # host's row limit (default Cloudflare's 8388608), and every combo gates its largest durable write at it.
@@ -34,3 +35,4 @@ claude/warm=report turns=512 rounds=2 profile=agent compact=32 reopen_bytes=3355
 claude/log=report turns=20 row_bytes=65536
 claude/log=measure profile=thinking turns=45 rounds=10 rule=index budget=67108864 formats=released peak_bytes=25165824 margin_bytes=0
 claude/warm=measure turns=3200 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
+claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 threads=on peak_bytes=25165824 margin_bytes=0
