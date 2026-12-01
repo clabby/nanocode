@@ -106,6 +106,10 @@ enum HarnessCommand {
         interrupted: bool,
         response: oneshot::Sender<std::io::Result<()>>,
     },
+    Follow {
+        capacity: TurnCapacity,
+        response: oneshot::Sender<std::io::Result<bool>>,
+    },
 }
 
 struct Harness {
@@ -135,6 +139,7 @@ struct Harness {
 enum Delivery<'a> {
     Task,
     Messages(&'a [AgentMessage]),
+    Follow(&'a (String, serde_json::Value)),
 }
 
 impl Delivery<'_> {
@@ -149,6 +154,7 @@ impl Delivery<'_> {
                     .join("-");
                 format!("subagent-messages:{session_id}:{ids}")
             }
+            Self::Follow((request_id, _)) => request_id.clone(),
         }
     }
 
@@ -285,6 +291,17 @@ impl HarnessHandle {
             response,
         })
         .await
+    }
+
+    pub(super) async fn follow(&self, capacity: TurnCapacity) -> std::io::Result<bool> {
+        let (response, result) = oneshot::channel();
+        self.commands
+            .send(Box::new(HarnessCommand::Follow { capacity, response }))
+            .await
+            .map_err(|_| std::io::Error::other("subagent harness is closed"))?;
+        result
+            .await
+            .map_err(|_| std::io::Error::other("subagent harness stopped before responding"))?
     }
 
     pub(super) fn enqueue_delivery(
@@ -591,6 +608,25 @@ impl Harness {
         self.active.take()
     }
 
+    async fn follow(&mut self, capacity: TurnCapacity) -> std::io::Result<bool> {
+        if self.active.is_some() || self.closing.is_fired() {
+            return Ok(false);
+        }
+        let (Some(registry), Some(agent)) = (self.registry.upgrade(), self.agent.as_ref()) else {
+            return Ok(false);
+        };
+        let session_id = agent.session_id().to_owned();
+        let Some(Some(pending)) = registry
+            .remote_pending_turn(&self.root_session_id, self.id, &session_id)
+            .await
+        else {
+            return Ok(false);
+        };
+        self.start_turn(String::new(), capacity, false, Delivery::Follow(&pending))
+            .await?;
+        Ok(true)
+    }
+
     async fn next_event(&mut self) -> HarnessEvent {
         let Some(active) = self.active.as_mut() else {
             self.submitted = None;
@@ -710,6 +746,10 @@ impl Harness {
                 response,
             } => {
                 let _ = response.send(self.resume(hibernated, capacity, interrupted).await);
+                false
+            }
+            HarnessCommand::Follow { capacity, response } => {
+                let _ = response.send(self.follow(capacity).await);
                 false
             }
         }

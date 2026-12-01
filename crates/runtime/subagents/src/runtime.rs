@@ -4976,12 +4976,61 @@ impl Registry {
                 Ok(result) => result,
                 Err(error) => Err(std::io::Error::other(error.to_string())),
             };
-            resumed.push((id, result));
+            if let Some(result) = result.transpose() {
+                resumed.push((id, result));
+            }
         }
         resumed
     }
 
     async fn resume_one(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<Option<MessageReceipt>> {
+        let result = match self.follow_restored(root_session_id, id).await {
+            Ok(true) => Ok(None),
+            Ok(false) => self
+                .send_resume_message(root_session_id, id)
+                .await
+                .map(Some),
+            Err(error) => Err(error),
+        };
+        self.pending_resume.update(|pending| {
+            if let Some(ids) = pending.get_mut(root_session_id) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    pending.remove(root_session_id);
+                }
+            }
+        });
+        self.changed();
+        result
+    }
+
+    async fn follow_restored(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<bool> {
+        if self.pending_turns.get().is_none()
+            || crate::sim::mutated(crate::sim::Mutation::RemoteResumeMessaged)
+        {
+            return Ok(false);
+        }
+        let target = self
+            .rehydrate(root_session_id, id, MessagePurpose::Coordinate)
+            .await?;
+        let root = root_session_id.to_owned();
+        let harness = self
+            .state
+            .call(move |state| state.harness_in_scope(&root, id))
+            .await?;
+        drop(target);
+        harness.follow(self.capacity.overdraw()).await
+    }
+
+    async fn send_resume_message(
         self: &Arc<Self>,
         root_session_id: &str,
         id: AgentId,
@@ -5000,26 +5049,15 @@ impl Registry {
                     .unwrap_or_else(|| durable::RESUME_MESSAGE.to_owned())
             })
             .await;
-        let result = self
-            .send_message_restored(
-                root_session_id,
-                id,
-                MessagePriority::Deferred,
-                MessagePurpose::Coordinate,
-                None,
-                message,
-            )
-            .await;
-        self.pending_resume.update(|pending| {
-            if let Some(ids) = pending.get_mut(root_session_id) {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    pending.remove(root_session_id);
-                }
-            }
-        });
-        self.changed();
-        result
+        self.send_message_restored(
+            root_session_id,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            message,
+        )
+        .await
     }
 
     async fn fail_unresumable(&self, root_session_id: &str, id: AgentId, mut error: String) {
@@ -6306,35 +6344,46 @@ impl Registry {
         id: AgentId,
         session_id: &str,
     ) -> std::io::Result<Option<(String, serde_json::Value)>> {
-        if let Some(resolver) = Option::clone(&self.pending_turns.get()) {
-            let scope = root.to_owned();
-            let resuming = self
-                .state
-                .call(move |state| {
-                    state
-                        .scopes
-                        .get(&scope)
-                        .and_then(|scope| scope.sessions.get(&id))
-                        .is_some_and(|session| session.resume_attempts > 0)
-                })
-                .await;
-            let mut attempt = 0_u32;
-            while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
-                match pending.await {
-                    Ok(pending) => return Ok(pending),
-                    Err(error) => {
-                        attempt = attempt.saturating_add(1);
-                        let delay = completion_retry_delay(attempt);
-                        nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
-                        platform::sleep(delay).await;
-                    }
-                }
-            }
+        if let Some(pending) = self.remote_pending_turn(root, id, session_id).await {
+            return Ok(pending);
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
             None => Ok(None),
         }
+    }
+
+    pub(super) async fn remote_pending_turn(
+        &self,
+        root: &str,
+        id: AgentId,
+        session_id: &str,
+    ) -> Option<Option<(String, serde_json::Value)>> {
+        let resolver = Option::clone(&self.pending_turns.get())?;
+        let scope = root.to_owned();
+        let resuming = self
+            .state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&scope)
+                    .and_then(|scope| scope.sessions.get(&id))
+                    .is_some_and(|session| session.resume_attempts > 0)
+            })
+            .await;
+        let mut attempt = 0_u32;
+        while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
+            match pending.await {
+                Ok(pending) => return Some(pending),
+                Err(error) => {
+                    attempt = attempt.saturating_add(1);
+                    let delay = completion_retry_delay(attempt);
+                    nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
+                    platform::sleep(delay).await;
+                }
+            }
+        }
+        None
     }
 
     pub(super) async fn harness_turn_started(
