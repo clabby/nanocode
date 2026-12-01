@@ -336,6 +336,10 @@ pub trait Tool: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn background_tasks(&self) -> Vec<RunningTask> {
+        self.running_tasks()
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
