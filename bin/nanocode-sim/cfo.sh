@@ -177,6 +177,7 @@ default_table='
 1 canary_child_forgets_notice canary:100 --scenario runtime --children remote --mutation child-forgets-notice
 1 canary_child_conversation_claimed canary:300 --scenario runtime --children remote --mutation child-conversation-claimed
 1 canary_child_respawns_fresh canary:400 --scenario runtime --children remote --mutation child-respawns-fresh
+1 canary_child_resume_messaged canary:16 --scenario runtime --store kv --children remote --mutation child-resume-messaged
 1 canary_child_delivery_fresh canary:1000 --scenario runtime --children remote --mutation child-delivery-fresh
 1 runtime_kv_remote_cancel_unsent pass:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once
 1 canary_child_cancel_unretried canary:16:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once --mutation child-cancel-unretried

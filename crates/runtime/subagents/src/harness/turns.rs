@@ -143,7 +143,7 @@ pub(super) fn start_turn<'a>(
     delivery: Delivery<'a>,
 ) -> RegistryFuture<'a, std::io::Result<Started>> {
     Box::pin(async move {
-        let initial = matches!(delivery, Delivery::Task);
+        let initial = matches!(delivery, Delivery::Task | Delivery::Follow(_));
         if this.active.is_some() {
             return Err(std::io::Error::other(format!(
                 "agent {} is not idle",
@@ -166,9 +166,14 @@ pub(super) fn start_turn<'a>(
             .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?
             .session_id()
             .to_owned();
-        let pending = registry
-            .pending_turn(&this.root_session_id, this.id, &session_id)
-            .await?;
+        let pending = match delivery {
+            Delivery::Follow(pending) => Some(pending.clone()),
+            _ => {
+                registry
+                    .pending_turn(&this.root_session_id, this.id, &session_id)
+                    .await?
+            }
+        };
         // The pending turn may already carry some of what this delivery holds; only the rest
         // is steered into it once it resumes.
         let carried = pending
