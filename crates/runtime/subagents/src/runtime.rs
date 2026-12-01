@@ -5008,8 +5008,9 @@ impl Registry {
             .state
             .call(move |state| state.harness_in_scope(&root, id))
             .await?;
+        let followed = harness.follow(self.capacity.overdraw()).await;
         drop(target);
-        harness.follow(self.capacity.overdraw()).await
+        followed
     }
 
     async fn send_resume_message(
