@@ -35,7 +35,7 @@ impl HarnessFamily {
         if *self == Self::Codex {
             ModelSelection::Codex(Model::Sol62)
         } else if *self == Self::Claude {
-            ModelSelection::Claude(ClaudeModel::Opus55)
+            ModelSelection::Claude(ClaudeModel::Opus56)
         } else {
             ModelSelection::new(self.clone(), "default")
         }
