@@ -632,7 +632,7 @@ fn bound_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<EncodedImage, ImagePr
     let format = guess_format(&bytes).ok_or_else(|| decode_error(DecodeError::UnknownFormat))?;
     let limits = Limits {
         alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-        dimension_max: None,
+        dimension_max: resample::MAX_PROMPT_AXIS,
     };
     let source = Decoder::new(&bytes, format, limits)
         .and_then(Decoder::decode)
@@ -784,7 +784,7 @@ fn load_for_prompt_bytes(
         };
         let decode_limits = Limits {
             alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-            dimension_max: None,
+            dimension_max: resample::MAX_PROMPT_AXIS,
         };
         let decoder =
             Decoder::new(&file_bytes, guessed_format, decode_limits).map_err(decode_error)?;
@@ -972,7 +972,7 @@ pub fn fit_data_url(url: &str, max_bytes: usize) -> Result<String, String> {
     let format = guess_format(&bytes).ok_or_else(|| DecodeError::UnknownFormat.to_string())?;
     let limits = Limits {
         alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-        dimension_max: None,
+        dimension_max: resample::MAX_PROMPT_AXIS,
     };
     let image = Decoder::new(&bytes, format, limits)
         .and_then(Decoder::decode)
