@@ -199,6 +199,8 @@ default_table='
 4 workspace_host pass --scenario workspace_host
 1 canary_workspace_host_hand_environment_ignored canary:8 --scenario workspace_host --mutation hand_environment_ignored
 1 canary_workspace_host_shell_environment_dropped canary:8 --scenario workspace_host --mutation shell_environment_dropped
+1 canary_workspace_host_read_pdf_dropped canary:8 --scenario workspace_host --mutation read_pdf_dropped
+1 canary_workspace_host_view_pdf_decoded canary:8 --scenario workspace_host --mutation view_pdf_decoded
 8 workspace_stack pass --scenario workspace_stack
 2 workspace_stack_twice pass --scenario workspace_stack --twice
 1 canary_workspace_stack_torn_commit canary:200 --scenario workspace_stack --mutation torn_commit
@@ -328,6 +330,8 @@ default_table='
 1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
 1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
 1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations
+1 canary_steer_carry_gates_history_pending_steers_shown canary:4 --scenario steer_carry --policy gatelog --mutation gates_history_pending_steers_shown
+1 canary_steer_carry_gates_turn_output_skipped canary:4 --scenario steer_carry --mutation gates_turn_output_skipped
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
@@ -382,6 +386,7 @@ default_table='
 1 canary_host_interrupt_gatelog_turns_unread canary:8 --scenario host_interrupt --policy gatelog --mutation gate_turns_unread
 1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
+1 canary_host_interrupt_resumed_before_close canary:8 --scenario host_interrupt --mutation resumed_before_close
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_configured_providers_missing canary:8 --scenario antigravity_durable --mutation configured_providers_missing
@@ -452,6 +457,8 @@ default_table='
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
+1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
+1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -461,6 +468,7 @@ default_table='
 1 canary_inbox_stress_move_uses_unreserved_prompt canary:8 --scenario inbox_stress --mutation move_uses_unreserved_prompt
 1 canary_inbox_stress_edit_retry_skips_receipt canary:8 --scenario inbox_stress --mutation edit_retry_skips_receipt
 1 canary_inbox_stress_rejected_turn_retries canary:8 --scenario inbox_stress --mutation rejected_turn_retries
+1 canary_inbox_stress_codex_rejected_retried canary:8 --scenario inbox_stress --mutation codex_rejected_retried
 1 canary_inbox_stress_steer_open_unread canary:8 --scenario inbox_stress --mutation gates_steer_open_unread
 1 canary_inbox_stress_steer_unacked canary:8 --scenario inbox_stress --mutation steer_unacked
 4 inbox_stress_gatelog pass --scenario inbox_stress --policy gatelog
@@ -571,6 +579,7 @@ default_table='
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
 1 canary_cell_calls_unshared_tool_metadata canary:8 --scenario cell_calls --mutation unshared_tool_metadata
 1 canary_cell_calls_force_remote_10s_yield canary:8 --scenario cell_calls --mutation force_remote_10s_yield
+1 canary_cell_calls_restart_closes_link canary:8 --scenario cell_calls --mutation restart_closes_link
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
@@ -912,6 +921,7 @@ default_table='
 1 canary_harness_bisect_reset_persistent_budget canary:8 --scenario harness_bisect --mutation reset_persistent_budget
 1 canary_harness_bisect_allow_ultra_for_persistent canary:8 --scenario harness_bisect --mutation allow_ultra_for_persistent
 1 canary_harness_bisect_codex_lite_parallel_tool_calls canary:8 --scenario harness_bisect --mutation codex_lite_parallel_tool_calls
+1 canary_harness_bisect_codex_direct_web_run_offered canary:8 --scenario harness_bisect --mutation codex_direct_web_run_offered
 4 audit_parity pass --scenario audit_parity
 1 audit_parity_twice pass --scenario audit_parity --twice
 1 canary_audit_parity_schema_order_variance canary:8 --scenario audit_parity --mutation schema_order_variance
@@ -936,12 +946,14 @@ default_table='
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
 4 prompt_cache pass --scenario prompt_cache
+2 prompt_cache_codex_input_files pass --scenario prompt_cache --codex-input-files
 1 prompt_cache_twice pass --scenario prompt_cache --twice
 1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped
 1 canary_prompt_cache_gatelog_reply_cancel_loses_thinking canary:8 --scenario prompt_cache --mutation gatelog_reply_cancel_loses_thinking
 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
 1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
+1 canary_prompt_cache_tool_host_prompt_file_omitted canary:8 --scenario prompt_cache --codex-input-files --mutation tool_host_prompt_file_omitted
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
 1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets
 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
@@ -974,6 +986,12 @@ default_table='
 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
 1 canary_prompt_cache_codex_child_inherits_parent_session_cache_key canary:8 --scenario prompt_cache --mutation codex_child_inherits_parent_session_cache_key
 1 canary_prompt_cache_codex_stored_ws_renewal_drops_continuation canary:8 --scenario prompt_cache --mutation codex_stored_ws_renewal_drops_continuation
+1 canary_prompt_cache_codex_tool_file_omitted canary:8 --scenario prompt_cache --codex-input-files --mutation codex_tool_file_omitted
+1 canary_prompt_cache_codex_input_file_ungated canary:8 --scenario prompt_cache --mutation codex_input_file_ungated
+1 canary_prompt_cache_codex_anthropic_file_dropped canary:8 --scenario prompt_cache --mutation codex_anthropic_file_dropped
+1 canary_prompt_cache_codex_file_estimated_by_length canary:8 --scenario prompt_cache --mutation codex_file_estimated_by_length
+1 canary_prompt_cache_codex_retained_file_uncharged canary:8 --scenario prompt_cache --mutation codex_retained_file_uncharged
+1 canary_prompt_cache_codex_nested_pdf_hidden canary:8 --scenario prompt_cache --mutation codex_nested_pdf_hidden
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
@@ -1009,6 +1027,11 @@ default_table='
 1 canary_cold_resume_wire_gates_preloaded_tools_unbound canary:4 --scenario cold_resume_wire --mutation gates_preloaded_tools_unbound
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
+1 canary_prompt_cache_pi_prompt_file_dropped canary:8 --scenario prompt_cache --mutation pi_prompt_file_dropped
+1 canary_prompt_cache_pi_tool_file_dropped canary:8 --scenario prompt_cache --mutation pi_tool_file_dropped
+1 canary_prompt_cache_pi_gemma_file_sent canary:8 --scenario prompt_cache --mutation pi_gemma_file_sent
+1 canary_prompt_cache_pi_gemma_file_estimated canary:8 --scenario prompt_cache --mutation pi_gemma_file_estimated
+1 canary_prompt_cache_pi_file_estimated_by_length canary:8 --scenario prompt_cache --mutation pi_file_estimated_by_length
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.

@@ -50,6 +50,7 @@ pub enum Mutation {
     TurnStartPast,
     CloseByPrompt,
     TurnIndexStale,
+    TurnOutputSkipped,
     SnapshotHeadMisread,
     StaleClaimed,
     SteerOpenUnread,
@@ -63,10 +64,11 @@ pub enum Mutation {
     ReplyWhenOpen,
     CompactionContextNoticeDropped,
     PreloadedToolsUnbound,
+    HistoryPendingSteersShown,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 58] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -110,6 +112,7 @@ impl Mutation {
         Self::TurnStartPast,
         Self::CloseByPrompt,
         Self::TurnIndexStale,
+        Self::TurnOutputSkipped,
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
         Self::SteerOpenUnread,
@@ -123,6 +126,7 @@ impl Mutation {
         Self::ReplyWhenOpen,
         Self::CompactionContextNoticeDropped,
         Self::PreloadedToolsUnbound,
+        Self::HistoryPendingSteersShown,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -170,6 +174,7 @@ impl Mutation {
             Self::TurnStartPast => "gates_turn_start_past",
             Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
+            Self::TurnOutputSkipped => "gates_turn_output_skipped",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
             Self::SteerOpenUnread => "gates_steer_open_unread",
@@ -183,6 +188,7 @@ impl Mutation {
             Self::ReplyWhenOpen => "gates_reply_when_open",
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
             Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
+            Self::HistoryPendingSteersShown => "gates_history_pending_steers_shown",
         }
     }
 }
